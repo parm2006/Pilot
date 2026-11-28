@@ -36,7 +36,10 @@ start the desktop session and its voice commands.
 
 From a source checkout, run `uv run pilot_app.py` to open the same desktop app.
 The desktop launcher saves preferences and launch flags in
-`%LOCALAPPDATA%Pilotsetup.json` on Windows.
+`%LOCALAPPDATA%\Pilot\setup.json` on Windows. To adjust the wake listener later,
+open **Pilot Wake Listener Settings** from the Start menu (or run
+`Pilot.exe --wake-settings`). To re-run or reset first-run setup preferences,
+edit or delete `%LOCALAPPDATA%\Pilot\setup.json` and relaunch Pilot.
 First use can download the tracking and voice command models. Whisper dictation
 uses a separate locally cached model.
 

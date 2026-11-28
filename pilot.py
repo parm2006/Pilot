@@ -48,6 +48,7 @@ import json
 import math
 import platform
 import sys
+import threading
 import time
 import urllib.request
 from collections import deque
@@ -78,6 +79,8 @@ PROFILE_PATH = APP_DIR / "profile.json"
 # in an un-mirrored frame so both eyes share the same horizontal convention.
 EYE_R = (33, 133)       # subject's RIGHT eye (appears on the image left)
 EYE_L = (362, 263)      # subject's LEFT  eye (appears on the image right)
+EYE_R_LIDS = (159, 145) # upper/lower eyelid landmarks for EYE_R
+EYE_L_LIDS = (386, 374) # upper/lower eyelid landmarks for EYE_L
 IRIS_CENTRES = (468, 473)
 PREVIEW_POINTS = (33, 133, 362, 263, 468, 473, 1)
 
@@ -100,7 +103,7 @@ CAL_POINTS = [
     (0.0, 1.0, "Look at the BOTTOM-LEFT corner"),
     (1.0, 1.0, "Look at the BOTTOM-RIGHT corner"),
 ]
-GAZE_EMA = 0.35     # per-frame weight of the newest iris sample (lower = smoother)
+GAZE_EMA = 0.25     # per-frame weight of the newest iris sample (lower = smoother)
 SETTLE_S = 1.0      # time to move head/eyes to the dot before sampling
 CAPTURE_S = 1.2     # sampling time per dot
 
@@ -133,11 +136,13 @@ def put_centered(img, text, cy, scale, color=(255, 255, 255), thick=2):
 
 
 def beep(high=True):
-    try:
-        import winsound
-        winsound.Beep(1000 if high else 600, 80)
-    except Exception:
-        pass
+    def _play():
+        try:
+            import winsound
+            winsound.Beep(1000 if high else 600, 80)
+        except Exception:
+            pass
+    threading.Thread(target=_play, daemon=True).start()
 
 
 def check_platform():
@@ -162,6 +167,7 @@ def ensure_model() -> Path:
         urllib.request.urlretrieve(MODEL_URL, tmp)
         tmp.replace(MODEL_PATH)
     except Exception as e:  # noqa: BLE001
+        tmp.unlink(missing_ok=True)
         sys.exit(f"Could not download the model ({e}).\nDownload it manually from\n  {MODEL_URL}\n"
                  f"and save it as\n  {MODEL_PATH}")
     return MODEL_PATH
@@ -255,6 +261,15 @@ class FaceTracker:
         d = cand[int(np.argmin(np.linalg.norm(cand, axis=1)))]   # iris nearest to this eye
         return np.array([d @ u, d @ v]) / w
 
+    @staticmethod
+    def eye_openness(pix, corners, lids) -> float:
+        """Geometric eyelid openness (vertical lid gap / eye width), invariant to swap_eyes."""
+        w = float(np.linalg.norm(pix[corners[1]] - pix[corners[0]]))
+        if w < 1.0:
+            return 0.0
+        h = float(np.linalg.norm(pix[lids[1]] - pix[lids[0]]))
+        return clamp((h / w - 0.10) / 0.12, 0.0, 1.0)
+
     def process(self, frame_bgr, t: float) -> Optional[Obs]:
         h, w = frame_bgr.shape[:2]
         rgb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2RGB)
@@ -277,11 +292,17 @@ class FaceTracker:
 
         g_r = self.eye_gaze(pix, *EYE_R)
         g_l = self.eye_gaze(pix, *EYE_L)
-        w_r = clamp((0.6 - b) / 0.3, 0.0, 1.0)          # ignore a closing eye
-        w_l = clamp((0.6 - a) / 0.3, 0.0, 1.0)
-        fresh = g_r is not None and g_l is not None and (w_r + w_l) > 0
+        w_r = self.eye_openness(pix, EYE_R, EYE_R_LIDS) if g_r is not None else 0.0
+        w_l = self.eye_openness(pix, EYE_L, EYE_L_LIDS) if g_l is not None else 0.0
+        w_sum = w_r + w_l
+        fresh = w_sum > 0.0
         if fresh:
-            self.last_gaze = (w_r * g_r + w_l * g_l) / (w_r + w_l)
+            acc = np.zeros(2)
+            if g_r is not None and w_r > 0.0:
+                acc += w_r * g_r
+            if g_l is not None and w_l > 0.0:
+                acc += w_l * g_l
+            self.last_gaze = acc / w_sum
         return Obs(t, yaw, pitch, self.last_gaze.copy(), fresh, bl, br,
                    bs.get("jawOpen", 0.0), pts)
 
@@ -292,8 +313,13 @@ class FaceTracker:
 class OneEuro:
     """1-Euro filter (Casiez et al. 2012): heavy smoothing when slow, light when fast."""
 
-    def __init__(self, min_cutoff: float, beta: float = 0.012, d_cutoff: float = 1.0):
-        self.min_cutoff, self.beta, self.d_cutoff = min_cutoff, beta, d_cutoff
+    def __init__(self, min_cutoff: float, beta: float = 2.8, d_cutoff: float = 1.0,
+                 scale: float = 2202.9, speed_floor: float = 0.015):
+        self.min_cutoff = min_cutoff
+        self.beta = beta
+        self.d_cutoff = d_cutoff
+        self.scale = max(1.0, float(scale))
+        self.speed_floor = max(0.0, float(speed_floor))
         self.reset()
 
     def reset(self, value=None, t=None):
@@ -315,7 +341,9 @@ class OneEuro:
         dx = (x - self.x) / dt
         a_d = self._alpha(self.d_cutoff, dt)
         self.dx = a_d * dx + (1 - a_d) * self.dx
-        cutoff = self.min_cutoff + self.beta * float(np.linalg.norm(self.dx))
+        speed_norm = float(np.linalg.norm(self.dx)) / self.scale
+        eff_speed = max(0.0, speed_norm - self.speed_floor)
+        cutoff = self.min_cutoff + self.beta * eff_speed
         a = self._alpha(cutoff, dt)
         self.x = a * x + (1 - a) * self.x
         self.t = t
@@ -326,7 +354,7 @@ class Mapper:
     """Ridge regression: feature vector -> screen pixels. Because it is *learned*
     from the calibration dots, axis directions/signs never have to be guessed."""
 
-    def __init__(self, lam: float = 0.5):
+    def __init__(self, lam: float = 0.25):
         self.lam = lam
 
     def fit(self, F, P, cols):
@@ -378,8 +406,15 @@ class CursorEngine:
                  speed=1.0, deadzone=0.12):
         self.W, self.H = W, H
         self.mapper, self.control = mapper, control
-        self.gain, self.speed, self.dz = gain, speed, deadzone
-        self.filt = OneEuro(min_cutoff=3.0 * (0.05 ** clamp(smoothing, 0.0, 1.0)))
+        self.gain, self.speed, self.dz = gain, speed, clamp(deadzone, 0.0, 0.9)
+        self.diag = max(1.0, math.hypot(W, H))
+        self.scale = max(0.25, H / 1080.0)
+        self.filt = OneEuro(
+            min_cutoff=2.2 * (0.05 ** clamp(smoothing, 0.0, 1.0)),
+            beta=2.8,
+            scale=self.diag,
+            speed_floor=0.015,
+        )
         self.centre = np.array([(W - 1) / 2, (H - 1) / 2])
         self.half = np.array([W / 2, H / 2])
         self.offset = np.zeros(2)
@@ -387,14 +422,11 @@ class CursorEngine:
         self.hist: deque = deque(maxlen=90)
         self.last_t: Optional[float] = None
         self._feats: Optional[np.ndarray] = None   # features with gaze low-passed
-
-        # Two-stage dynamic bubble smoothing from version 2/3 (calm, jitter-free glide)
         self.bubble = self.centre.copy()
-        self.bubble_radius = 40.0
-        self.min_bubble_radius = 14.0
-        self.max_bubble_radius = 65.0
-        self.radius_alpha = 0.20
-        self.cursor_alpha = 0.28
+
+    @staticmethod
+    def _dt_alpha(a: float, dt: float) -> float:
+        return 1.0 - (1.0 - clamp(a, 0.0, 1.0)) ** (dt * 30.0)
 
     def _smooth_feats(self, feats) -> np.ndarray:
         """Iris position is ~3x noisier than head angle, so low-pass just the gaze part."""
@@ -409,25 +441,23 @@ class CursorEngine:
         return self.centre + self.gain * (p - self.centre)
 
     def update(self, t, feats) -> np.ndarray:
-        dt = 0.0 if self.last_t is None else min(t - self.last_t, 0.1)
+        dt = 0.0 if self.last_t is None else min(max(t - self.last_t, 0.0), 0.1)
         self.last_t = t
         q = self.filt(self.predict(self._smooth_feats(feats)), t)
         if self.control == "absolute":
-            # Target from 1-Euro filtered prediction
+            step_dt = dt if dt > 0.0 else 1.0 / 30.0
             target = np.clip(q, 0, [self.W - 1, self.H - 1])
 
-            # Stage 1: Bubble smoothing with velocity-adaptive responsiveness
-            speed = float(np.hypot(target[0] - self.bubble[0], target[1] - self.bubble[1]))
-            bubble_alpha = float(np.interp(speed, [0, 200], [0.03, 0.25]))
+            # Stage 1: Resolution- and FPS-normalized bubble smoothing
+            speed = float(np.hypot(target[0] - self.bubble[0], target[1] - self.bubble[1])) / self.scale
+            bubble_alpha = self._dt_alpha(float(np.interp(speed, [0.0, 200.0], [0.025, 0.28])), step_dt)
             self.bubble = (bubble_alpha * target) + ((1.0 - bubble_alpha) * self.bubble)
 
-            # Stage 2: Dynamic bubble radius (expands on rapid movement, shrinks at rest)
-            target_radius = float(np.interp(speed, [0, 180], [self.min_bubble_radius, self.max_bubble_radius]))
-            self.bubble_radius = (self.radius_alpha * target_radius) + ((1.0 - self.radius_alpha) * self.bubble_radius)
-
-            # Stage 3: Cursor glides towards bubble center; deadband calm when inside bubble
+            # Stage 2: Smooth continuous ramp from calm fine aiming to snappy cross-screen motion
             dist = float(np.hypot(self.bubble[0] - self.pos[0], self.bubble[1] - self.pos[1]))
-            active_alpha = self.cursor_alpha if dist > self.bubble_radius else self.cursor_alpha * 0.35
+            u = clamp((dist / self.scale) / 70.0, 0.0, 1.0)
+            smooth_u = u * u * (3.0 - 2.0 * u)
+            active_alpha = self._dt_alpha(0.06 + (0.34 - 0.06) * smooth_u, step_dt)
             self.pos = (active_alpha * self.bubble) + ((1.0 - active_alpha) * self.pos)
 
             # Screen boundary clamp
@@ -442,27 +472,34 @@ class CursorEngine:
 
     def recenter(self, feats):
         """Treat the current pose as 'looking at the screen centre'."""
-        f = self._feats if self._feats is not None else feats
+        f = np.asarray(feats, float).copy()
+        self._feats = f.copy()
         self.offset = self.centre - self.mapper.predict(f)
         self.filt.reset()
+        self.hist.clear()
         self.bubble = self.centre.copy()
         self.pos = self.centre.copy()
 
     def rewind(self, t_back):
         """Jump back to where the cursor was just before a blink/wink started."""
+        if not self.hist:
+            return
+        chosen = self.hist[-1][1]
         for ts, p in self.hist:
             if ts >= t_back:
-                self.pos = p.copy()
-                self.bubble = p.copy()
-                return
+                chosen = p
+                break
+        self.pos = chosen.copy()
+        self.bubble = chosen.copy()
 
     def release(self, t):
         """Resume after a freeze without a jump."""
-        if self.control == "absolute":
-            self.filt.reset(self.pos, t)
-            self.bubble = self.pos.copy()
-        else:
-            self.filt.reset()
+        self._feats = None
+        self.last_t = t
+        self.filt.reset()
+        self.bubble = self.pos.copy()
+        self.hist.clear()
+        self.hist.append((t, self.pos.copy()))
 
 
 # --------------------------------------------------------------------------- #
@@ -477,14 +514,14 @@ class WinkDetector:
         self.long_hold = long_hold
         self.min_frames = min_frames
         self.freeze_thr, self.settle, self.pause_hold = freeze_thr, settle, pause_hold
-        self.clear()
-        self.last_closed = -1e9
-        self.both_since: Optional[float] = None
         self.pause_armed = True
+        self.clear()
 
     def clear(self):
         self.state = {s: {"since": None, "frames": 0, "fired_long": False, "peak": 0.0}
                       for s in ("left", "right")}
+        self.last_closed = -1e9
+        self.both_since: Optional[float] = None
 
     def update(self, t, bl, br) -> list[tuple[str, bool]]:
         events = []
@@ -499,19 +536,20 @@ class WinkDetector:
                 st["peak"] = max(st["peak"], me)
                 dur = t - st["since"]
                 if side == "left":
-                    if st["frames"] == 7:
-                        events.append((side, True))
-                    elif st["frames"] == 14:
-                        events.append((side, True))
-                    elif st["frames"] == 21:
+                    if st["frames"] in (7, 14, 21):
                         events.append((side, True))
                 elif not st["fired_long"] and dur >= self.long_hold and st["frames"] >= self.min_frames:
                     st["fired_long"] = True
                     events.append((side, True))
 
             elif st["since"] is not None:
-                # Re-arm as soon as eye relaxes
-                reopened = me < cfg["close"] * 0.82 or me < st["peak"] - 0.15 or (me - other) < 0.18
+                # Re-arm as soon as eye relaxes or the other eye closes too much
+                reopened = (
+                    me < cfg["close"] * 0.85
+                    or me < st["peak"] - 0.15
+                    or other > cfg["other_max"]
+                    or (me - other) < 0.14
+                )
                 if reopened:
                     st.update(since=None, frames=0, fired_long=False, peak=0.0)
 
@@ -663,7 +701,7 @@ def calibrate_pose(ui, cam, tracker, W, H):
         if feat is None:
             raise RuntimeError("Could not see your face during calibration.")
         F.append(feat)
-        P.append([px, py])
+        P.append([mx, my])
     F, P = np.array(F), np.array(P)
     span = F[:, :2].max(0) - F[:, :2].min(0)
     if span.min() < 2.0:
@@ -674,49 +712,54 @@ def calibrate_pose(ui, cam, tracker, W, H):
 
 def calibrate_wink(ui, cam, tracker):
     print("Calibration 2/2: wink test.")
+    prev_swap = tracker.swap_eyes
+    new_swap = prev_swap
     tracker.swap_eyes = False                    # collect RAW eyeBlinkLeft / eyeBlinkRight
     steps = [("rest", "Relax - keep BOTH eyes open", 1.8, 0.5),
              ("left", "Close ONLY your LEFT eye and hold it", 3.4, 1.4),
              ("right", "Close ONLY your RIGHT eye and hold it", 3.4, 1.4)]
     data = {}
-    for key, text, dur, skip in steps:
-        t0 = time.perf_counter()
-        rows = []
-        while True:
-            frame = read_frame(cam)
-            now = time.perf_counter()
-            el = now - t0
-            obs = tracker.process(frame, now) if frame is not None else None
-            img = ui.blank()
-            s = ui.H / 1080.0
-            put_centered(img, text, int(ui.H * 0.4), 1.4 * s, (255, 255, 255), max(1, int(2 * s)))
-            put_centered(img, "(winks are detected from a few eye-closing measurements)"
-                         if key == "rest" else "Get ready... then hold it until the bar fills",
-                         int(ui.H * 0.4) + int(50 * s), 0.7 * s, (190, 190, 190), 1)
-            bw = int(500 * s)
-            x0, y0 = (ui.W - bw) // 2, int(ui.H * 0.55)
-            cv2.rectangle(img, (x0, y0), (x0 + bw, y0 + int(14 * s)), (90, 90, 90), 1)
-            cv2.rectangle(img, (x0, y0), (x0 + int(bw * clamp(el / dur, 0, 1)), y0 + int(14 * s)),
-                          (0, 220, 0), -1)
-            if obs is None:
-                put_centered(img, "face not detected", int(ui.H * 0.7), 0.9 * s, (60, 60, 255), 2)
-            elif el >= skip:
-                rows.append([obs.blink_l, obs.blink_r])
-            ui.show(img)
-            if el >= dur:
-                break
-        if len(rows) < 8:
-            raise RuntimeError("Could not see your face during wink calibration.")
-        data[key] = np.array(rows)
-    res = analyse_wink(data["rest"], data["left"], data["right"])
-    tracker.swap_eyes = res["swap"]
-    if not res["ok"]:
-        print("  Could not clearly separate your two eyes - using defaults. Try --recalibrate in good light.")
-        res = copy.deepcopy(DEFAULT_WINK)
-    for side in ("left", "right"):
-        if not res[side]["enabled"]:
-            print(f"  Your {side} wink wasn't distinct enough from a blink -> {side} wink DISABLED.")
-    return {k: res[k] for k in ("swap", "left", "right")}
+    try:
+        for key, text, dur, skip in steps:
+            t0 = time.perf_counter()
+            rows = []
+            while True:
+                frame = read_frame(cam)
+                now = time.perf_counter()
+                el = now - t0
+                obs = tracker.process(frame, now) if frame is not None else None
+                img = ui.blank()
+                s = ui.H / 1080.0
+                put_centered(img, text, int(ui.H * 0.4), 1.4 * s, (255, 255, 255), max(1, int(2 * s)))
+                put_centered(img, "(winks are detected from a few eye-closing measurements)"
+                             if key == "rest" else "Get ready... then hold it until the bar fills",
+                             int(ui.H * 0.4) + int(50 * s), 0.7 * s, (190, 190, 190), 1)
+                bw = int(500 * s)
+                x0, y0 = (ui.W - bw) // 2, int(ui.H * 0.55)
+                cv2.rectangle(img, (x0, y0), (x0 + bw, y0 + int(14 * s)), (90, 90, 90), 1)
+                cv2.rectangle(img, (x0, y0), (x0 + int(bw * clamp(el / dur, 0, 1)), y0 + int(14 * s)),
+                              (0, 220, 0), -1)
+                if obs is None:
+                    put_centered(img, "face not detected", int(ui.H * 0.7), 0.9 * s, (60, 60, 255), 2)
+                elif el >= skip:
+                    rows.append([obs.blink_l, obs.blink_r])
+                ui.show(img)
+                if el >= dur:
+                    break
+            if len(rows) < 8:
+                raise RuntimeError("Could not see your face during wink calibration.")
+            data[key] = np.array(rows)
+        res = analyse_wink(data["rest"], data["left"], data["right"])
+        if not res["ok"]:
+            print("  Could not clearly separate your two eyes - using defaults. Try --recalibrate in good light.")
+            res = copy.deepcopy(DEFAULT_WINK)
+        new_swap = res["swap"]
+        for side in ("left", "right"):
+            if not res[side]["enabled"]:
+                print(f"  Your {side} wink wasn't distinct enough from a blink -> {side} wink DISABLED.")
+        return {k: res[k] for k in ("swap", "left", "right")}
+    finally:
+        tracker.swap_eyes = new_swap
 
 
 # --------------------------------------------------------------------------- #
@@ -735,7 +778,9 @@ def load_profile(W, H) -> dict:
 
 def save_profile(d: dict):
     APP_DIR.mkdir(parents=True, exist_ok=True)
-    PROFILE_PATH.write_text(json.dumps(d, indent=1))
+    tmp = PROFILE_PATH.with_suffix(".tmp")
+    tmp.write_text(json.dumps(d, indent=1))
+    tmp.replace(PROFILE_PATH)
 
 
 def ensure_calibration(profile, cam, tracker, W, H, force_pose=False, force_wink=False):
@@ -796,16 +841,23 @@ class Mouse:
 
 class Controls:
     def __init__(self):
+        self._lock = threading.Lock()
         self._pending: set = set()
 
     def push(self, cmd):
-        self._pending.add(cmd)
+        with self._lock:
+            self._pending.add(cmd)
 
     def take(self, cmd) -> bool:
-        if cmd in self._pending:
-            self._pending.discard(cmd)
-            return True
-        return False
+        with self._lock:
+            if cmd in self._pending:
+                self._pending.discard(cmd)
+                return True
+            return False
+
+    def clear(self):
+        with self._lock:
+            self._pending.clear()
 
 
 def start_hotkeys(ctl: Controls):
@@ -845,10 +897,16 @@ class Hud:
 
 STATE_COLOURS = {"TRACKING": (0, 220, 0), "PAUSED": (0, 165, 255),
                  "NO FACE": (0, 0, 255), "FROZEN": (0, 255, 255)}
-KEYMAP = {27: "quit", ord("q"): "quit", ord("p"): "pause", ord(" "): "pause", 32: "pause",
-          ord("c"): "reset", ord("C"): "reset", ord("w"): "wink",
-          ord("r"): "recal", ord("R"): "recal",
-          ord("m"): "control", ord("i"): "input", ord("v"): "voice"}
+KEYMAP = {
+    27: "quit", ord("q"): "quit", ord("Q"): "quit",
+    ord("p"): "pause", ord("P"): "pause", ord(" "): "pause",
+    ord("c"): "reset", ord("C"): "reset",
+    ord("w"): "wink", ord("W"): "wink",
+    ord("r"): "recal", ord("R"): "recal",
+    ord("m"): "control", ord("M"): "control",
+    ord("i"): "input", ord("I"): "input",
+    ord("v"): "voice", ord("V"): "voice",
+}
 
 
 class Preview:
@@ -965,8 +1023,8 @@ def parse_args(argv=None):
     g.add_argument("--embed-margin", type=float, default=0.04,
                    help="best match must beat the next different command by this much")
     g.add_argument("--voice-verbose", action="store_true", help="print every transcript and fuzzy-match scores")
-    g.add_argument("--whisper-model", default="base.en", help="local Whisper dictation model from Pilot's cache")
-    g.add_argument("--dictation-gap", type=float, default=0.8, help="seconds of silence ending a dictated phrase (0.2 to 5)")
+    g.add_argument("--whisper-model", default="distil-medium.en", help="local Whisper dictation model from Pilot's cache")
+    g.add_argument("--dictation-gap", type=float, default=1.0, help="seconds of silence ending a dictated phrase (0.2 to 5)")
     return p.parse_args(argv)
 
 
@@ -992,6 +1050,12 @@ def run(args, *, on_calibrated=None):
     dragging = False
     voice = None
 
+    def release_drag():
+        nonlocal dragging
+        if dragging:
+            mouse.up()
+            dragging = False
+
     try:
         tracker = FaceTracker(model)
         hotkeys = start_hotkeys(ctl)
@@ -1001,6 +1065,7 @@ def run(args, *, on_calibrated=None):
         except CalibrationAborted:
             print("Calibration aborted.")
             return
+        ctl.clear()
         if on_calibrated is not None:
             on_calibrated()
         tracker.swap_eyes = profile["wink"]["swap"]
@@ -1009,6 +1074,7 @@ def run(args, *, on_calibrated=None):
         engine = CursorEngine(W, H, mapper, args.control, args.gain, args.smoothing,
                               args.speed, args.deadzone)
         engine.pos[:] = (mouse.x, mouse.y)
+        engine.bubble[:] = (mouse.x, mouse.y)
         preview = None if args.no_preview else Preview(screen=(W, H))
         wink = make_wink(profile, args)
         mouth = MouthDrag() if args.mouth_drag else None
@@ -1029,6 +1095,19 @@ def run(args, *, on_calibrated=None):
         while True:
             frame = read_frame(cam)
             if frame is None:
+                if ctl.take("quit"):
+                    break
+                if preview is not None:
+                    key = cv2.waitKey(1) & 0xFF
+                    if key in KEYMAP:
+                        ctl.push(KEYMAP[key])
+                    try:
+                        if cv2.getWindowProperty(preview.NAME, cv2.WND_PROP_VISIBLE) < 1:
+                            ctl.push("quit")
+                    except cv2.error:
+                        ctl.push("quit")
+                    if ctl.take("quit"):
+                        break
                 continue
             now = time.perf_counter()
             fps = 0.9 * fps + 0.1 / max(now - prev_t, 1e-3)
@@ -1041,7 +1120,9 @@ def run(args, *, on_calibrated=None):
             if ctl.take("pause"):
                 paused = not paused
                 beep(not paused)
-                if not paused:
+                if paused:
+                    release_drag()
+                else:
                     engine.release(now)
                 status_str = "PAUSED" if paused else "ACTIVE"
                 print(f"[CURSOR CONTROL] {status_str} (Press SPACE, 'p', or F8 to toggle)")
@@ -1063,15 +1144,19 @@ def run(args, *, on_calibrated=None):
                 else:
                     engine.pos[:] = engine.centre
                     engine.bubble[:] = engine.centre
+                    engine.hist.clear()
+                    engine._feats = None
                     engine.filt.reset()
-                mouse.move(int(engine.pos[0]), int(engine.pos[1]))
-                last_sent = (int(engine.pos[0]), int(engine.pos[1]))
+                rx, ry = int(round(engine.pos[0])), int(round(engine.pos[1]))
+                mouse.move(rx, ry)
+                last_sent = (rx, ry)
                 flash_text, flash_until = "RESET / RECENTER", now + 0.8
                 beep(high=True)
-                print(f"[RESET] Cursor centered at ({int(engine.pos[0])}, {int(engine.pos[1])})")
+                print(f"[RESET] Cursor centered at ({rx}, {ry})")
 
             for cmd in ("recal", "wink"):
                 if ctl.take(cmd):
+                    release_drag()
                     try:
                         profile = ensure_calibration(profile, cam, tracker, W, H,
                                                      force_pose=(cmd == "recal"),
@@ -1079,6 +1164,10 @@ def run(args, *, on_calibrated=None):
                         tracker.swap_eyes = profile["wink"]["swap"]
                         F, P = np.array(profile["F"]), np.array(profile["P"])
                         engine.mapper = build_mapper(F, P, W, H, input_name)[0]
+                        if cmd == "recal":
+                            engine.offset[:] = 0.0
+                            engine.hist.clear()
+                            engine._feats = None
                         engine.filt.reset()
                         wink = make_wink(profile, args)
                         if voice is not None:
@@ -1087,6 +1176,8 @@ def run(args, *, on_calibrated=None):
                         print("Calibration aborted - keeping the previous one.")
                     except RuntimeError as e:
                         print(e)
+                    finally:
+                        ctl.clear()
                     obs = None
 
             # ---------------- voice (+ hand mute) --------------------------------
@@ -1114,6 +1205,8 @@ def run(args, *, on_calibrated=None):
                 wink.clear()
                 state = "NO FACE"
                 lost_since = lost_since or now
+                if now - lost_since > 0.5:
+                    release_drag()
                 if now - lost_since > 1.0:
                     engine.filt.reset()
             else:
@@ -1123,7 +1216,9 @@ def run(args, *, on_calibrated=None):
                 if any(ev[0] == "toggle_pause" for ev in events):
                     paused = not paused
                     beep(not paused)
-                    if not paused:
+                    if paused:
+                        release_drag()
+                    else:
                         engine.release(now)
                     status_str = "PAUSED" if paused else "ACTIVE"
                     print(f"[CURSOR CONTROL] {status_str} (both eyes closed ~1.2 s)")
@@ -1135,8 +1230,9 @@ def run(args, *, on_calibrated=None):
                     if frozen:
                         if not was_frozen:
                             engine.rewind(now - 0.10)
-                            mouse.move(*engine.pos)
-                            last_sent = (int(engine.pos[0]), int(engine.pos[1]))
+                            rx, ry = int(round(engine.pos[0])), int(round(engine.pos[1]))
+                            mouse.move(rx, ry)
+                            last_sent = (rx, ry)
                     else:
                         if was_frozen:
                             engine.release(now)

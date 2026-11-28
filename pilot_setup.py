@@ -43,6 +43,13 @@ FONT = "Segoe UI"
 TRACKING_LABELS = {"head": "Head", "eyes": "Eyes", "hybrid": "Combined"}
 
 
+def format_summary(preferences):
+    summary = f"{preferences.primary_eye.title()} wink  ·  {TRACKING_LABELS[preferences.tracking]} tracking"
+    summary += "  ·  Voice on" if preferences.voice else "  ·  Voice off"
+    summary += "  ·  Wake on" if preferences.startup_listener else "  ·  Wake off"
+    return summary
+
+
 class SetupWizard:
     def __init__(self, root, preferences, error):
         self.root = root
@@ -63,15 +70,26 @@ class SetupWizard:
         self.scale = root.winfo_fpixels("1i") / 96
         self.configure_style()
         self.content_width = self.pixels(440)
+        self.min_body_height = round(root.winfo_fpixels("3.9i"))
+        self._placed = False
         self.shell = tk.Frame(root, bg=BG, padx=30, pady=22)
         self.shell.pack(fill="both", expand=True)
         self.render()
-        root.update_idletasks()
-        width = max(500, self.shell.winfo_reqwidth())
+        self._fit_window(center=True)
+        self._placed = True
+
+    def _fit_window(self, center=False):
+        self.root.update_idletasks()
+        width = max(self.pixels(500), self.shell.winfo_reqwidth())
         height = self.shell.winfo_reqheight()
-        x = max(0, (root.winfo_screenwidth() - width) // 2)
-        y = max(0, (root.winfo_screenheight() - height) // 2)
-        root.geometry(f"{width}x{height}+{x}+{y}")
+        if center:
+            x = max(0, (self.root.winfo_screenwidth() - width) // 2)
+            y = max(0, (self.root.winfo_screenheight() - height) // 2)
+            self.root.geometry(f"{width}x{height}+{x}+{y}")
+        else:
+            width = max(width, self.root.winfo_width())
+            height = max(height, self.root.winfo_height())
+            self.root.geometry(f"{width}x{height}")
 
     def pixels(self, size):
         return round(size * self.scale)
@@ -169,9 +187,12 @@ class SetupWizard:
             segment = tk.Frame(progress, bg=ACCENT if index <= self.step else PANEL, height=3)
             segment.pack(side="left", fill="x", expand=True, padx=(0, 5 if index < 2 else 0))
 
-        body = tk.Frame(self.shell, bg=BG, width=self.content_width, height=self.root.winfo_fpixels("3.9i"))
-        body.pack(fill="x")
-        body.pack_propagate(False)
+        body_holder = tk.Frame(self.shell, bg=BG)
+        body_holder.pack(fill="both", expand=True)
+        body_holder.columnconfigure(0, minsize=self.content_width, weight=1)
+        body_holder.rowconfigure(0, minsize=self.min_body_height, weight=1)
+        body = tk.Frame(body_holder, bg=BG)
+        body.grid(row=0, column=0, sticky="nsew")
         (self.controls, self.listening, self.calibration)[self.step](body)
 
         footer = tk.Frame(self.shell, bg=BG)
@@ -184,6 +205,8 @@ class SetupWizard:
                             style="Next.TButton", command=self.advance)
         action.pack(side="left", fill="x", expand=True)
         action.bind("<Return>", lambda _event: action.invoke())
+        if self._placed:
+            self._fit_window()
         self.root.after_idle(lambda: action.winfo_exists() and action.focus_set())
 
     def title(self, body, title, description):
@@ -248,11 +271,12 @@ class SetupWizard:
             brief = self.error.splitlines()[0][:140]
             self.label(body, brief, 10, "#FFB6A6").pack(fill="x", pady=(6, 0))
         else:
-            summary = f"{self.eye.get().title()} wink  ·  {TRACKING_LABELS[self.tracking.get()]} tracking"
-            summary += "  ·  Voice on" if self.voice.get() else "  ·  Voice off"
-            self.label(body, summary, 10, ACCENT).pack(fill="x", pady=(15, 0))
+            current = Preferences(self.eye.get(), self.tracking.get(), self.voice.get(),
+                                  self.palm.get(), self.startup.get())
+            self.label(body, format_summary(current), 10, ACCENT).pack(fill="x", pady=(15, 0))
 
     def back(self):
+        self.error = ""
         self.step -= 1
         self.render()
 

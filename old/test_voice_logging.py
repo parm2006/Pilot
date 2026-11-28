@@ -1,12 +1,17 @@
 import io
 import json
+import os
 import queue
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
-from pilot_voice import Actuator, Router, VoiceEngine, compile_command, load_commands, parse_combo
+import numpy as np
+
+from pilot_voice import (Actuator, Router, VoiceEngine, VoiceSystem,
+                         compile_command, load_commands, parse_combo)
 
 
 class VoiceLoggingTests(unittest.TestCase):
@@ -18,6 +23,7 @@ class VoiceLoggingTests(unittest.TestCase):
         self.events = queue.Queue()
         self.engine = VoiceEngine(Router(table), self.events)
         self.engine._transcribe = Mock(return_value="something unrelated")
+        self.addCleanup(self.engine.stop)
 
     def utterance(self, text, paused=False):
         output = io.StringIO()
@@ -121,6 +127,109 @@ class VoiceLoggingTests(unittest.TestCase):
     def test_control_letters_are_in_active_grammar_but_not_paused_grammar(self):
         self.assertIn("control c", json.loads(self.engine._grammar()))
         self.assertNotIn("control c", json.loads(self.engine._grammar(only_control=True)))
+
+    def test_resume_listener_is_suppressed_on_fast_path_when_not_paused(self):
+        output = self.utterance("resume listener", paused=False)
+        self.assertIn("no match", output)
+        self.assertTrue(self.events.empty())
+
+    def test_load_commands_skips_empty_and_punctuation_only_aliases(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "commands.json"
+            cfg.write_text(json.dumps({
+                "commands": {
+                    "copy": {"keys": "ctrl+c", "aliases": ["", "   ", "!!!", "copy that"]}
+                }
+            }), encoding="utf-8")
+            table, _, problems = load_commands(cfg)
+            self.assertEqual(problems, [])
+            self.assertNotIn("", table)
+            self.assertIn("copy", table)
+            self.assertIn("copy that", table)
+
+    def test_router_fuzzy_handles_concurrent_reload_and_zero_fuzzy_commands(self):
+        cmd = compile_command("copy", {"keys": "ctrl+c"})
+        table = {"copy": cmd}
+
+        class ReloadingEmbedder:
+            def __init__(self):
+                self.router = None
+
+            def embed(self, texts):
+                if self.router is not None:
+                    self.router._index = None  # simulate concurrent set_commands()
+                return np.array([[1.0, 0.0]], dtype=np.float32)
+
+        embedder = ReloadingEmbedder()
+        router = Router(table, embedder=None)
+        router.embedder = embedder
+        router._index = (["copy"], np.array([[1.0, 0.0]], dtype=np.float32), ["copy"])
+        embedder.router = router
+        res = router.fuzzy("duplicate")
+        self.assertIsNotNone(res)
+        self.assertEqual(res.label, "copy")
+
+        # Zero fuzzy commands should not crash _build_index
+        non_fuzzy = {"stop": compile_command("stop", {"builtin": "stop_all", "fuzzy": False})}
+        router2 = Router(non_fuzzy, embedder=None)
+        router2.embedder = Mock()
+        router2._build_index(non_fuzzy)
+        self.assertIsNone(router2._index)
+        self.assertEqual(router2.index_state, "ready")
+
+    def test_min_confidence_and_key_delay_hot_reload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = Path(tmp) / "commands.json"
+            cfg.write_text(json.dumps({
+                "settings": {"minConfidence": 0.60, "keyDelayMs": 15},
+                "commands": {"copy": {"keys": "ctrl+c"}}
+            }), encoding="utf-8")
+            system = object.__new__(VoiceSystem)
+            system.cfg_path = cfg
+            system._cli_min_conf = None
+            system.router = Router({})
+            system.engine = self.engine
+            system.act = Actuator(Mock(), key_delay_ms=15)
+            system._mtime = system._stat()
+            system._next_poll = 0.0
+
+            cfg.write_text(json.dumps({
+                "settings": {"minConfidence": 0.78, "keyDelayMs": 25},
+                "commands": {"copy": {"keys": "ctrl+c"}}
+            }), encoding="utf-8")
+            os.utime(cfg, (system._mtime + 5, system._mtime + 5))
+            with redirect_stdout(io.StringIO()):
+                system._poll_config(10.0)
+            self.assertAlmostEqual(system.engine.min_conf, 0.78)
+            self.assertAlmostEqual(system.act.key_delay_ms, 25.0)
+
+            # CLI override prevents minConfidence from being overwritten
+            system._cli_min_conf = 0.42
+            system.engine.min_conf = 0.42
+            cfg.write_text(json.dumps({
+                "settings": {"minConfidence": 0.90, "keyDelayMs": 5},
+                "commands": {"copy": {"keys": "ctrl+c"}}
+            }), encoding="utf-8")
+            os.utime(cfg, (system._mtime + 5, system._mtime + 5))
+            with redirect_stdout(io.StringIO()):
+                system._poll_config(20.0)
+            self.assertAlmostEqual(system.engine.min_conf, 0.42)
+            self.assertAlmostEqual(system.act.key_delay_ms, 5.0)
+
+    def test_actuator_key_delay_and_run_args(self):
+        pg = Mock()
+        act = Actuator(pg, key_delay_ms=10)
+        cmd = compile_command("copy all", {"keys": ["ctrl+a", "ctrl+c"]})
+        with patch("pilot_voice.time.sleep") as sleeper:
+            act.do(cmd)
+        self.assertEqual(pg.hotkey.call_count, 2)
+        sleeper.assert_called_once_with(0.01)
+
+        with patch("pilot_voice.subprocess.Popen") as popen:
+            act.do(compile_command("open", {"run": "notepad.exe", "args": None}))
+            popen.assert_called_with(["notepad.exe"])
+            act.do(compile_command("open2", {"run": "app.exe", "args": ["a b", "c"]}))
+            popen.assert_called_with(["app.exe", "a b", "c"])
 
 
 if __name__ == "__main__":

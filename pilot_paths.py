@@ -2,8 +2,15 @@
 
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
-APP_DIR = Path(os.environ["LOCALAPPDATA"]) / "Pilot" if "LOCALAPPDATA" in os.environ else Path.home() / ".pilot"
+
+def _default_app_dir():
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    return Path(local_app_data) / "Pilot" if local_app_data else Path.home() / ".pilot"
+
+
+APP_DIR = _default_app_dir()
 LEGACY_DIR = Path.home() / ".eye_mouse"
 
 
@@ -17,11 +24,20 @@ def migrate_settings():
     # Keep the old files available to earlier builds and avoid copying large models.
     for name in ("setup.json", "profile.json"):
         legacy, current = LEGACY_DIR / name, APP_DIR / name
-        if legacy.is_file() and not current.exists():
+        if not legacy.is_file() or current.exists():
+            continue
+        temporary_path = None
+        try:
             contents = legacy.read_bytes()
             APP_DIR.mkdir(parents=True, exist_ok=True)
-            try:
-                with current.open("xb") as stream:
-                    stream.write(contents)
-            except FileExistsError:
-                pass
+            with NamedTemporaryFile(mode="wb", dir=APP_DIR, delete=False) as stream:
+                temporary_path = Path(stream.name)
+                stream.write(contents)
+            if not current.exists():
+                temporary_path.replace(current)
+                temporary_path = None
+        except OSError:
+            pass
+        finally:
+            if temporary_path is not None:
+                temporary_path.unlink(missing_ok=True)

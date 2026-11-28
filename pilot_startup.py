@@ -11,8 +11,13 @@ import winreg
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_VALUE = "PilotWakeListener"
 DESKTOP_LOCK = r"Local\Pilot.Desktop"
+WAKE_LOCK = r"Local\Pilot.Wake"
 WAKE_MIC_LOCK = r"Local\Pilot.WakeMicrophone"
 WAKE_STOP_EVENT = r"Local\Pilot.WakeStop"
+
+WAIT_OBJECT_0 = 0x00000000
+WAIT_ABANDONED = 0x00000080
+WAIT_TIMEOUT = 0x00000102
 
 kernel = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR)
@@ -34,9 +39,9 @@ def session_lock(name, timeout_ms=0):
     acquired = False
     try:
         result = kernel.WaitForSingleObject(handle, timeout_ms)
-        if result not in (0, 0x80, 258):
+        if result not in (WAIT_OBJECT_0, WAIT_ABANDONED, WAIT_TIMEOUT):
             raise ctypes.WinError(ctypes.get_last_error())
-        acquired = result != 258
+        acquired = result != WAIT_TIMEOUT
         yield acquired
     finally:
         if acquired:
@@ -57,13 +62,38 @@ def wake_command():
             "-ExecutionPolicy", "RemoteSigned", "-File", str(listener)]
 
 
-def wake_enabled():
+def wake_startup_command():
+    return subprocess.list2cmdline([*wake_command(), "-Registered"])
+
+
+def wake_registered_command():
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as key:
-            winreg.QueryValueEx(key, RUN_VALUE)
-        return True
+            value, _ = winreg.QueryValueEx(key, RUN_VALUE)
+        return value if isinstance(value, str) else None
     except FileNotFoundError:
+        return None
+
+
+def wake_enabled():
+    return wake_registered_command() is not None
+
+
+def _signal_wake_stop():
+    handle = kernel.OpenEventW(0x0002, False, WAKE_STOP_EVENT)  # EVENT_MODIFY_STATE
+    if not handle:
         return False
+    try:
+        if not kernel.SetEvent(handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.CloseHandle(handle)
+    return True
+
+
+def _write_run_value(command_line):
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, access=winreg.KEY_SET_VALUE) as key:
+        winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, command_line)
 
 
 def disable_wake():
@@ -72,13 +102,7 @@ def disable_wake():
             winreg.DeleteValue(key, RUN_VALUE)
     except FileNotFoundError:
         pass
-    handle = kernel.OpenEventW(0x0002, False, WAKE_STOP_EVENT)  # EVENT_MODIFY_STATE
-    if handle:
-        try:
-            if not kernel.SetEvent(handle):
-                raise ctypes.WinError(ctypes.get_last_error())
-        finally:
-            kernel.CloseHandle(handle)
+    _signal_wake_stop()
 
 
 def configure_wake(enabled):
@@ -95,14 +119,22 @@ def configure_wake(enabled):
     except subprocess.TimeoutExpired as error:
         raise RuntimeError("Windows Speech did not respond. Try enabling the wake listener again.") from error
     if result.returncode != 0:
-        raise RuntimeError("The wake listener needs English Speech installed in Windows Settings.")
-    was_registered = wake_enabled()
-    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, access=winreg.KEY_SET_VALUE) as key:
-        winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, startup_command)
+        detail = (result.stderr or "").strip()
+        if not detail or "English Speech" in detail:
+            raise RuntimeError("The wake listener needs English Speech installed in Windows Settings.")
+        first_line = next((line.strip() for line in detail.splitlines() if line.strip()), detail)
+        raise RuntimeError(f"Could not start the wake listener: {first_line}")
+    previous_command = wake_registered_command()
+    _write_run_value(startup_command)
+    if previous_command is not None and _signal_wake_stop():
+        with session_lock(WAKE_LOCK, timeout_ms=2000):
+            pass
     try:
         subprocess.Popen([*command, "-Registered"], creationflags=subprocess.CREATE_NO_WINDOW,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
-        if not was_registered:
+        if previous_command is None:
             disable_wake()
+        else:
+            _write_run_value(previous_command)
         raise

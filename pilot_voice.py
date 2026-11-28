@@ -28,8 +28,11 @@ import json
 import os
 import queue
 import re
+import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.request
@@ -41,7 +44,8 @@ from typing import Optional
 
 import numpy as np
 
-from pilot_dictation import LocalWhisper, SpeechBuffer, foreground_window, type_text
+from pilot_dictation import (DEFAULT_WHISPER_MODEL, LocalWhisper, SpeechBuffer,
+                             foreground_window, type_text)
 from pilot_paths import APP_DIR, cached_data
 
 VOSK_MODEL_NAME = "vosk-model-small-en-us-0.15"
@@ -160,7 +164,9 @@ def load_commands(path: Path):
             continue
         table[key] = cmd
         for alias in action.get("aliases", []):
-            table.setdefault(norm_text(alias), cmd)
+            alias_key = norm_text(str(alias))
+            if alias_key:
+                table.setdefault(alias_key, cmd)
     return table, data.get("settings", {}), problems
 
 
@@ -244,13 +250,19 @@ class Router:
     def _build_index(self, table):
         try:
             keys = [p for p, c in table.items() if c.fuzzy]
+            if not keys:
+                if table is self.table:
+                    self._index = None
+                    self.index_state = "ready"
+                return
             M = np.vstack([self.embedder.embed(keys[i:i + 64]) for i in range(0, len(keys), 64)])
             if table is self.table:                      # ignore if the table was reloaded meanwhile
                 self._index = (keys, M, [table[k].phrase for k in keys])
                 self.index_state = "ready"
         except Exception as e:  # noqa: BLE001
-            self.index_state = f"unavailable ({e})"
-            print(f"[voice] fuzzy matching off: {e}")
+            if table is self.table:
+                self.index_state = f"unavailable ({e})"
+                print(f"[voice] fuzzy matching off: {e}")
 
     def route(self, text: str) -> Optional[Resolved]:
         t = norm_text(text)
@@ -273,7 +285,8 @@ class Router:
         return self.fuzzy(t)
 
     def fuzzy(self, t: str) -> Optional[Resolved]:
-        if self.embedder is None or self._index is None:
+        index = self._index
+        if self.embedder is None or index is None:
             return None
         if not 1 <= len(t.split()) <= self.max_words:    # long speech is conversation, not a command
             return None
@@ -284,7 +297,9 @@ class Router:
                 self._warned = True
                 print(f"[voice] embedding call failed: {e}")
             return None
-        keys, M, owners = self._index
+        keys, M, owners = index
+        if not keys:
+            return None
         sims = M @ v
         order = np.argsort(-sims)
         best = int(order[0])
@@ -307,23 +322,31 @@ class Actuator:
 
     AUTOSCROLL_EVERY = 0.25
 
-    def __init__(self, pg, dry=False):
+    def __init__(self, pg, dry=False, key_delay_ms: float = 0.0):
         self.pg, self.dry = pg, dry
+        self.key_delay_ms = max(0.0, float(key_delay_ms))
         self.auto = 0
         self._last_auto = 0.0
 
     def _wheel(self, notches: int, horizontal=False):
         if self.dry or notches == 0:
             return
-        if sys.platform.startswith("win"):
-            import ctypes
-            flag = 0x1000 if horizontal else 0x0800                 # HWHEEL / WHEEL
-            step = 120 if notches > 0 else -120
-            for _ in range(abs(notches)):
-                ctypes.windll.user32.mouse_event(flag, 0, 0, step, 0)
-                time.sleep(0.012)
-        else:
-            (self.pg.hscroll if horizontal else self.pg.scroll)(notches)
+        try:
+            if sys.platform.startswith("win"):
+                import ctypes
+                mouse_event = ctypes.windll.user32.mouse_event
+                mouse_event.argtypes = (ctypes.c_uint, ctypes.c_long, ctypes.c_long,
+                                        ctypes.c_int, ctypes.c_size_t)
+                mouse_event.restype = None
+                flag = 0x1000 if horizontal else 0x0800             # HWHEEL / WHEEL
+                step = 120 if notches > 0 else -120
+                for _ in range(abs(notches)):
+                    mouse_event(flag, 0, 0, step, 0)
+                    time.sleep(0.012)
+            else:
+                (self.pg.hscroll if horizontal else self.pg.scroll)(notches)
+        except Exception as e:  # noqa: BLE001
+            print(f"[voice] scroll failed: {e}")
 
     def do(self, cmd: Command) -> Optional[str]:
         a = cmd.action
@@ -337,14 +360,39 @@ class Actuator:
             self.auto = int(a["autoscroll"])
             self._last_auto = 0.0
         if cmd.keys and not self.dry:
-            for _ in range(max(1, int(a.get("repeat", 1)))):
+            try:
+                repeats = max(1, int(a.get("repeat", 1)))
+            except (TypeError, ValueError):
+                repeats = 1
+            delay = max(0.0, float(self.key_delay_ms)) / 1000.0
+            first = True
+            for _ in range(repeats):
                 for combo in cmd.keys:
-                    self.pg.hotkey(*combo, interval=0.0)
+                    if not first and delay > 0:
+                        time.sleep(delay)
+                    first = False
+                    try:
+                        self.pg.hotkey(*combo, interval=0.0)
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[voice] hotkey failed for {cmd.phrase}: {e}")
         if "text" in a and not self.dry:
-            self.pg.write(str(a["text"]), interval=0.005)
+            text_val = str(a["text"])
+            try:
+                type_text(text_val)
+            except Exception:  # noqa: BLE001
+                try:
+                    self.pg.write(text_val, interval=0.005)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[voice] text input failed for {cmd.phrase}: {e}")
         if "run" in a and not self.dry:
             try:
-                args = str(a.get("args", "")).split()
+                raw_args = a.get("args")
+                if raw_args is None:
+                    args = []
+                elif isinstance(raw_args, list):
+                    args = [str(x) for x in raw_args]
+                else:
+                    args = shlex.split(str(raw_args), posix=False)
                 subprocess.Popen([str(a["run"])] + args)
             except Exception as e:  # noqa: BLE001
                 print(f"[voice] could not run {a['run']}: {e}")
@@ -354,10 +402,13 @@ class Actuator:
             self._wheel(int(a["hscroll"]), horizontal=True)
         if "mouse" in a and not self.dry:
             kind = a["mouse"]
-            if kind == "double":
-                self.pg.doubleClick()
-            else:
-                self.pg.click(button=kind)
+            try:
+                if kind == "double":
+                    self.pg.doubleClick()
+                else:
+                    self.pg.click(button=kind)
+            except Exception as e:  # noqa: BLE001
+                print(f"[voice] mouse action failed for {cmd.phrase}: {e}")
         return None
 
     def tick(self, now: float):
@@ -420,6 +471,8 @@ def is_open_palm(landmarks, world_landmarks, handedness, frame_aspect) -> bool:
     # Measure the visible finger gaps in the camera image, in equal units on both axes.
     image[:, 0] *= frame_aspect
     visible_palm_width = np.linalg.norm(image[5] - image[17])
+    if visible_palm_width < 1e-6:
+        return False
     for a, b in ((4, 8), (8, 12), (12, 16), (16, 20)):
         base_a = 2 if a == 4 else a - 3
         base_b = b - 3
@@ -482,6 +535,13 @@ class HandGate:
             self.up = False
         return self.up
 
+    def close(self):
+        if self.lm is not None:
+            try:
+                self.lm.close()
+            except Exception:  # noqa: BLE001
+                pass
+
 
 # --------------------------------------------------------------------------- #
 # the listening thread
@@ -496,52 +556,124 @@ def ensure_vosk_model(path_hint: Optional[str] = None) -> Path:
     model = root / VOSK_MODEL_NAME
     root.mkdir(parents=True, exist_ok=True)
     print(f"Downloading Vosk speech model {VOSK_MODEL_NAME} (~40 MB) ...")
-    zpath = root / (VOSK_MODEL_NAME + ".zip")
-    urllib.request.urlretrieve(VOSK_MODEL_URL, zpath)
-    with zipfile.ZipFile(zpath) as z:
-        z.extractall(root)
-    zpath.unlink(missing_ok=True)
+    zpath = root / (VOSK_MODEL_NAME + ".zip.part")
+    tmp_dir = Path(tempfile.mkdtemp(dir=root, prefix=f".{VOSK_MODEL_NAME}-"))
+    try:
+        urllib.request.urlretrieve(VOSK_MODEL_URL, zpath)
+        with zipfile.ZipFile(zpath) as z:
+            z.extractall(tmp_dir)
+        extracted = tmp_dir / VOSK_MODEL_NAME
+        if not (extracted / "am").exists():
+            raise RuntimeError(f"downloaded Vosk archive missing {VOSK_MODEL_NAME}/am")
+        if model.exists():
+            shutil.rmtree(model)
+        os.replace(extracted, model)
+    finally:
+        zpath.unlink(missing_ok=True)
+        shutil.rmtree(tmp_dir, ignore_errors=True)
     return model
+
+
+MAX_UTT_BLOCKS = 120  # ~15 s cap on buffered utterance audio under continuous noise
 
 
 class VoiceEngine(threading.Thread):
     """Reads the microphone, decides what was said, and queues ("do", Resolved) for the main loop."""
 
     def __init__(self, router: Router, out: "queue.Queue", mic=None, min_conf=0.55,
-                 model_path=None, verbose=False, whisper_model="base.en", dictation_gap=0.8):
+                 model_path=None, verbose=False, whisper_model=DEFAULT_WHISPER_MODEL, dictation_gap=1.0):
         super().__init__(daemon=True, name="voice")
         self.router, self.out, self.mic = router, out, mic
         self.min_conf, self.model_path, self.verbose = min_conf, model_path, verbose
-        self.muted = False            # set from the camera loop (open palm)
-        self.paused = False           # "pause listener"
-        self.status = "STARTING"
+        self._dictation_lock = threading.RLock()
+        self._muted = False           # set from the camera loop (open palm)
+        self._paused = False          # "pause listener"
+        self._status = "STARTING"
         self.error: Optional[str] = None
         self.heard = ("", 0.0)
         self._halt = threading.Event()
-        self._dirty = True
+        self._dirty_gen = 1
+        self._built_gen = 0
         self._pre: list[bytes] = []
         self._utt: list[bytes] = []
         self._in_speech = False
         self._was_muted = False
         self.whisper_model, self.dictation_gap = whisper_model, dictation_gap
         self.whisper = None
+        self._whisper_loading = False
+        self._whisper_error: Optional[str] = None
         self._dictation_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="dictation")
         self._dictation_buffer = None
         self._dictation_future = None
         self._dictation_reported = False
         self._dictation_target = None
         self._dictation_generation = 0
-        self._dictation_lock = threading.Lock()
         self._was_paused = False
+
+    @property
+    def muted(self) -> bool:
+        with self._dictation_lock:
+            return self._muted
+
+    @muted.setter
+    def muted(self, value: bool):
+        with self._dictation_lock:
+            self._muted = bool(value)
+
+    @property
+    def paused(self) -> bool:
+        with self._dictation_lock:
+            return self._paused
+
+    @paused.setter
+    def paused(self, value: bool):
+        with self._dictation_lock:
+            self._paused = bool(value)
+
+    @property
+    def status(self) -> str:
+        with self._dictation_lock:
+            return self._status
+
+    @status.setter
+    def status(self, value: str):
+        with self._dictation_lock:
+            self._status = value
+
+    @property
+    def _dirty(self) -> bool:
+        with self._dictation_lock:
+            return self._dirty_gen != self._built_gen
+
+    @_dirty.setter
+    def _dirty(self, value: bool):
+        with self._dictation_lock:
+            if value:
+                self._dirty_gen += 1
+            else:
+                self._built_gen = self._dirty_gen
+
+    def _idle_status_locked(self) -> str:
+        if self._muted:
+            return "MUTED (open palm)"
+        if self._paused:
+            return "PAUSED"
+        return "LISTENING"
 
     # --- public ---------------------------------------------------------- #
     def reload(self):
-        self._dirty = True
+        with self._dictation_lock:
+            self._dirty_gen += 1
 
     def stop(self):
         self._halt.set()
         self.cancel_dictation()
         self._dictation_pool.shutdown(wait=False, cancel_futures=True)
+
+    def is_dictation_active(self, generation: int) -> bool:
+        with self._dictation_lock:
+            return (generation == self._dictation_generation and not self._muted
+                    and not self._paused and not self._halt.is_set())
 
     def cancel_dictation(self):
         with self._dictation_lock:
@@ -552,28 +684,52 @@ class VoiceEngine(threading.Thread):
             future, self._dictation_future = self._dictation_future, None
             if future is not None:
                 future.cancel()
-        self._dirty = True
+            self._dirty_gen += 1
 
     def begin_dictation(self):
-        if self.whisper is None:
-            print("[dictation] Whisper unavailable; dictation was not started", flush=True)
-            return
         with self._dictation_lock:
-            if self.paused or self.muted or self._halt.is_set():
+            if self.whisper is None:
+                if self._whisper_loading:
+                    print("[dictation] Whisper is still loading; try again in a moment", flush=True)
+                else:
+                    print("[dictation] Whisper unavailable; dictation was not started", flush=True)
+                return
+            if self._paused or self._muted or self._halt.is_set():
                 return
             self._dictation_generation += 1
             self._dictation_target = foreground_window()
             self._dictation_buffer = SpeechBuffer(gap=self.dictation_gap)
             self._dictation_reported = False
-        self.status = "DICTATING"
-        self._reset()
+            self._status = "DICTATING"
+        if threading.current_thread() is self or not self.is_alive():
+            self._reset()
+        else:
+            self.reload()
         print(f"[dictation] ready: speak, then pause {self.dictation_gap:g}s to finish", flush=True)
 
-    def finish_dictation(self):
+    def finish_dictation(self, generation: Optional[int] = None):
         with self._dictation_lock:
+            if generation is not None and generation != self._dictation_generation:
+                return
             self._dictation_future = None
-        self._dirty = True
-        self.status = "LISTENING"
+            self._dirty_gen += 1
+            if not self._halt.is_set():
+                self._status = self._idle_status_locked()
+
+    def _load_whisper(self):
+        try:
+            print(f"[dictation] loading local Whisper {self.whisper_model} ...", flush=True)
+            model = LocalWhisper(self.whisper_model)
+            with self._dictation_lock:
+                self.whisper = model
+                self._whisper_loading = False
+                self._whisper_error = None
+            print("[dictation] ready; say 'dictate' before speaking your text", flush=True)
+        except Exception as e:  # noqa: BLE001
+            with self._dictation_lock:
+                self._whisper_loading = False
+                self._whisper_error = str(e)
+            print(f"[dictation] unavailable: {e}", flush=True)
 
     def _record_dictation(self, data):
         with self._dictation_lock:
@@ -588,14 +744,22 @@ class VoiceEngine(threading.Thread):
             if generation != self._dictation_generation or self._halt.is_set():
                 return
             self._dictation_buffer = None
-            self._reset()
+            whisper = self.whisper
             if not audio:
-                self.status = "LISTENING"
+                self._status = self._idle_status_locked()
                 print("[dictation] no speech captured; returning to commands", flush=True)
-                return
-            self.status = "TRANSCRIBING"
-            print(f"[dictation] transcribing {len(audio) / (SAMPLE_RATE * 2):.1f}s locally", flush=True)
-            self._dictation_future = self._dictation_pool.submit(self.whisper.transcribe, audio)
+                should_reset = True
+            elif whisper is None:
+                self._status = self._idle_status_locked()
+                print("[dictation] Whisper unavailable; returning to commands", flush=True)
+                should_reset = True
+            else:
+                self._status = "TRANSCRIBING"
+                print(f"[dictation] transcribing {len(audio) / (SAMPLE_RATE * 2):.1f}s locally", flush=True)
+                self._dictation_future = self._dictation_pool.submit(whisper.transcribe, audio)
+                should_reset = True
+        if should_reset:
+            self._reset()
 
     def _poll_dictation(self):
         with self._dictation_lock:
@@ -608,7 +772,9 @@ class VoiceEngine(threading.Thread):
             except Exception as e:  # noqa: BLE001
                 print(f"[dictation] transcription failed: {e}", flush=True)
                 self._dictation_future = None
-                self._dirty = True
+                self._dirty_gen += 1
+                if not self._halt.is_set():
+                    self._status = self._idle_status_locked()
                 return
             print(f"[dictation] transcript: {text!r}", flush=True)
             self.heard = (text or "<no words recognized>", time.time())
@@ -622,14 +788,18 @@ class VoiceEngine(threading.Thread):
             phrases = list(self.router.table) + CONTROL_PHRASES
         return json.dumps(sorted(set(phrases)) + ["[unk]"])
 
-    def _build(self):
+    def _build(self, built_gen: Optional[int] = None):
         KR = self._KR
         self.rec_cmd = KR(self.model, SAMPLE_RATE, self._grammar())
         self.rec_paused = KR(self.model, SAMPLE_RATE, self._grammar(only_control=True))
         for r in (self.rec_cmd, self.rec_paused):
             r.SetWords(True)
         self.rec_free = KR(self.model, SAMPLE_RATE)
-        self._dirty = False
+        with self._dictation_lock:
+            if built_gen is None:
+                self._built_gen = self._dirty_gen
+            else:
+                self._built_gen = max(self._built_gen, built_gen)
         self._reset()
 
     def _reset(self):
@@ -637,7 +807,7 @@ class VoiceEngine(threading.Thread):
             try:
                 r.Reset()
             except Exception:  # noqa: BLE001
-                self._dirty = True
+                self.reload()
         self._pre, self._utt, self._in_speech = [], [], False
 
     def run(self):
@@ -649,12 +819,6 @@ class VoiceEngine(threading.Thread):
             self.status = "OFF"
             print(f"[voice] {self.error}")
             return
-        try:
-            print(f"[dictation] loading local Whisper {self.whisper_model} ...", flush=True)
-            self.whisper = LocalWhisper(self.whisper_model)
-            print("[dictation] ready; say 'dictate' before speaking your text", flush=True)
-        except Exception as e:  # noqa: BLE001
-            print(f"[dictation] unavailable: {e}", flush=True)
         try:
             SetLogLevel(-1)
             self._KR = KaldiRecognizer
@@ -680,10 +844,20 @@ class VoiceEngine(threading.Thread):
         with stream:
             print(f"[voice] listening ({len(self.router.table)} phrases). "
                   f"Say 'pause listener' / 'stop listener'.")
+            with self._dictation_lock:
+                should_load_whisper = self.whisper is None and not self._whisper_loading
+                if should_load_whisper:
+                    self._whisper_loading = True
+            if should_load_whisper:
+                threading.Thread(target=self._load_whisper, daemon=True, name="whisper-load").start()
             while not self._halt.is_set():
                 try:
                     data = q.get(timeout=0.2)
                 except queue.Empty:
+                    try:
+                        self._poll_dictation()
+                    except Exception as e:  # noqa: BLE001
+                        print(f"[voice] error: {e}")
                     continue
                 try:
                     self._step(data)
@@ -692,8 +866,11 @@ class VoiceEngine(threading.Thread):
         self.status = "OFF"
 
     def _step(self, data: bytes):
-        if self._dirty:
-            self._build()
+        with self._dictation_lock:
+            target_gen = self._dirty_gen
+            need_build = target_gen != self._built_gen
+        if need_build:
+            self._build(target_gen)
         muted = self.muted
         if muted != self._was_muted:
             self._was_muted = muted
@@ -705,38 +882,48 @@ class VoiceEngine(threading.Thread):
         if muted:
             self.status = "MUTED (open palm)"
             return
-        if self.paused != self._was_paused:
-            self._was_paused = self.paused
-            if self.paused:
+        paused = self.paused
+        if paused != self._was_paused:
+            self._was_paused = paused
+            if paused:
                 self.cancel_dictation()
             self._reset()
-        if self._dictation_buffer is not None:
+        with self._dictation_lock:
+            dictating = self._dictation_buffer is not None
+        if dictating:
             self.status = "DICTATING"
-            # Keep the explicit stop phrases available without routing dictated commands.
+            # Keep multi-word stop_all phrases available without routing dictated commands.
             if self.rec_paused.AcceptWaveform(data):
                 heard = json.loads(self.rec_paused.Result())
-                if norm_text(heard.get("text", "")) in ("stop pilot", "stop listener"):
-                    resolved = self.router.table.get(norm_text(heard["text"]))
+                raw = heard.get("text", "")
+                norm = norm_text(raw)
+                if "[unk]" not in raw and len(norm.split()) >= 2:
+                    resolved = self.router.table.get(norm)
                     words = heard.get("result") or []
                     if resolved is not None and resolved.builtin == "stop_all" and words and all(
                             word.get("conf", 0) >= self.min_conf for word in words):
                         self.cancel_dictation()
-                        self._emit(Resolved(resolved.phrase, resolved, "exact"), heard["text"])
+                        self._emit(Resolved(resolved.phrase, resolved, "exact"), raw)
                         return
             self._record_dictation(data)
             return
         self._poll_dictation()
-        busy = self._dictation_future is not None
-        self.status = "PAUSED" if self.paused else "TRANSCRIBING" if busy else "LISTENING"
-        rec = self.rec_paused if self.paused or busy else self.rec_cmd
-        (self._utt if self._in_speech else self._pre).append(data)
-        if not self._in_speech and len(self._pre) > 4:      # keep ~0.5 s of lead-in only
-            self._pre.pop(0)
+        with self._dictation_lock:
+            busy = self._dictation_future is not None
+        self.status = "PAUSED" if paused else "TRANSCRIBING" if busy else "LISTENING"
+        rec = self.rec_paused if paused or busy else self.rec_cmd
+        if self._in_speech:
+            if len(self._utt) < MAX_UTT_BLOCKS:
+                self._utt.append(data)
+        else:
+            self._pre.append(data)
+            if len(self._pre) > 4:                          # keep ~0.5 s of lead-in only
+                self._pre.pop(0)
         if rec.AcceptWaveform(data):
             res = json.loads(rec.Result())
             audio = b"".join(self._utt if self._in_speech else self._pre)
             self._pre, self._utt, self._in_speech = [], [], False
-            self._on_utterance(res, audio, rec is self.rec_paused)
+            self._on_utterance(res, audio, paused, busy=busy)
         elif not self._in_speech and json.loads(rec.PartialResult()).get("partial"):
             self._in_speech, self._utt, self._pre = True, list(self._pre), []
 
@@ -753,14 +940,15 @@ class VoiceEngine(threading.Thread):
         parts.append(json.loads(self.rec_free.FinalResult()).get("text", ""))
         return " ".join(p for p in parts if p)
 
-    def _on_utterance(self, res: dict, audio: bytes, paused_rec: bool):
+    def _on_utterance(self, res: dict, audio: bytes, paused_rec: bool, busy: bool = False):
         raw = res.get("text", "").strip()
         words = res.get("result") or []
         conf = sum(w.get("conf", 1.0) for w in words) / len(words) if words else 1.0
         confidence = f"{conf:.0%}" if words else "not reported"
         print(f'[voice] command guess: {raw!r} (confidence: {confidence})', flush=True)
         known = "[unk]" not in raw
-        cmd = self.router.table.get(norm_text(raw)) if known else None
+        norm = norm_text(raw) if known else ""
+        cmd = self.router.table.get(norm) if known else None
         combo = parse_combo(raw) if known else None
         if paused_rec:                                      # paused: only resume / stop are honoured
             if cmd is not None and cmd.builtin in ("resume_listener", "stop_all") and conf >= self.min_conf:
@@ -768,13 +956,24 @@ class VoiceEngine(threading.Thread):
             else:
                 print("[voice] listener paused; ignoring speech", flush=True)
             return
+        if busy:                                            # transcribing: only 2+-word stop_all is honoured
+            if (cmd is not None and cmd.builtin == "stop_all"
+                    and len(norm.split()) >= 2 and conf >= self.min_conf):
+                self.cancel_dictation()
+                self._emit(Resolved(cmd.phrase, cmd, "exact"), raw)
+            else:
+                print("[voice] transcribing dictation; ignoring speech", flush=True)
+            return
         text = ""
         if self.verbose or (cmd is None and combo is None) or conf < self.min_conf:
             text = self._transcribe(audio)
             print(f'[voice] transcript: {text!r}' if text else
                   "[voice] transcript: <no words recognized>", flush=True)
         if cmd is not None and conf >= self.min_conf:
-            self._emit(Resolved(cmd.phrase, cmd, "exact"), raw)
+            if cmd.builtin == "resume_listener":
+                self._emit(None, raw)                       # not paused, nothing to resume
+            else:
+                self._emit(Resolved(cmd.phrase, cmd, "exact"), raw)
             return
         if combo is not None and conf >= self.min_conf:
             self._emit(self.router.route(raw), raw)
@@ -813,11 +1012,16 @@ class VoiceSystem:
         self.router = Router(table, embedder, args.embed_threshold, args.embed_margin,
                              verbose=args.voice_verbose)
         self.events: queue.Queue = queue.Queue()
-        min_conf = args.voice_confidence if args.voice_confidence is not None \
+        self._cli_min_conf = args.voice_confidence
+        min_conf = self._cli_min_conf if self._cli_min_conf is not None \
             else float(settings.get("minConfidence", 0.55))
+        try:
+            key_delay_ms = float(settings.get("keyDelayMs", 0.0))
+        except (TypeError, ValueError):
+            key_delay_ms = 0.0
         self.engine = VoiceEngine(self.router, self.events, args.mic, min_conf,
                                   args.vosk_model, args.voice_verbose, args.whisper_model, args.dictation_gap)
-        self.act = Actuator(mouse.pg, dry=args.dry_run)
+        self.act = Actuator(mouse.pg, dry=args.dry_run, key_delay_ms=key_delay_ms)
         self.hand: Optional[HandGate] = None
         if not args.no_hand_mute:
             try:
@@ -840,6 +1044,11 @@ class VoiceSystem:
 
     def stop(self):
         self.engine.stop()
+        if self.hand is not None:
+            try:
+                self.hand.close()
+            except Exception:  # noqa: BLE001
+                pass
 
     def clear_events(self):
         self.engine.cancel_dictation()
@@ -858,12 +1067,22 @@ class VoiceSystem:
             return
         self._mtime = m
         try:
-            table, _, problems = load_commands(self.cfg_path)
+            table, settings, problems = load_commands(self.cfg_path)
         except Exception as e:  # noqa: BLE001
             print(f"[voice] commands.json not reloaded: {e}")
             return
         for p in problems:
             print(f"[voice] skipped command {p}")
+        if self._cli_min_conf is None and "minConfidence" in settings:
+            try:
+                self.engine.min_conf = float(settings["minConfidence"])
+            except (TypeError, ValueError):
+                pass
+        if "keyDelayMs" in settings:
+            try:
+                self.act.key_delay_ms = max(0.0, float(settings["keyDelayMs"]))
+            except (TypeError, ValueError):
+                pass
         self.router.set_commands(table)
         self.engine.reload()
         print(f"[voice] reloaded {len(table)} phrases")
@@ -876,6 +1095,7 @@ class VoiceSystem:
                 self.engine.muted = self.hand.update(frame, now)
                 if self.engine.muted and not was_muted:
                     self.engine.cancel_dictation()
+                    self.act.auto = 0
             except Exception as e:  # noqa: BLE001
                 print(f"[voice] hand muting stopped: {e}")
                 self.hand, self.engine.muted = None, False
@@ -889,8 +1109,7 @@ class VoiceSystem:
             if kind == "dictation":
                 text, target, generation = r
                 try:
-                    if (generation != self.engine._dictation_generation or self.engine.muted
-                            or self.engine.paused or self.engine._halt.is_set()):
+                    if not self.engine.is_dictation_active(generation):
                         print("[dictation] cancelled text was not inserted", flush=True)
                     elif text and not self.act.dry and foreground_window() != target:
                         print("[dictation] window changed; text printed above was not inserted", flush=True)
@@ -903,8 +1122,7 @@ class VoiceSystem:
                 except Exception as e:  # noqa: BLE001
                     print(f"[dictation] could not insert text: {e}", flush=True)
                 finally:
-                    if generation == self.engine._dictation_generation:
-                        self.engine.finish_dictation()
+                    self.engine.finish_dictation(generation)
                 continue
             b = self.act.do(r.command)
             if b == "stop_all":
@@ -913,10 +1131,15 @@ class VoiceSystem:
             if b == "pause_listener":
                 self.engine.paused = True
                 self.engine.cancel_dictation()
+                self.act.auto = 0
             elif b == "resume_listener":
                 self.engine.paused = False
             elif b:
+                if b == "pause_pilot":
+                    self.act.auto = 0
                 out.append(b)
+        if self.engine.muted or self.engine.paused:
+            self.act.auto = 0
         self.act.tick(now)
         return out
 
