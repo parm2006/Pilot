@@ -7,7 +7,7 @@ pilot.py - hands-free cursor control with frame-counted wink clicking
 * LEFT wink = primary click (RIGHT wink = right click, optional)
 * Hold the primary wink: single clicks at frames 7, 14, and 21, then reopen to reset.
 * --right flag swaps roles: your RIGHT eye becomes primary click, left eye = right click
-* Secondary wink: one right click per deliberate hold.
+* Secondary wink: short deliberate hold (~0.18-0.55 s) = right click; sustained hold (~0.55 s+) = left-button drag until eye opens.
 * VOICE (local, pilot_voice.py + commands.json): say a command and it runs. Face an open PALM with
   fingers spread toward the camera to mute voice input. Say "control c" etc. for Ctrl+letter.
   "pause listener" = silence voice only, "stop pilot" = close the desktop session.
@@ -418,6 +418,7 @@ class CursorEngine:
         self.centre = np.array([(W - 1) / 2, (H - 1) / 2])
         self.half = np.array([W / 2, H / 2])
         self.offset = np.zeros(2)
+        self.drag_offset = np.zeros(2)
         self.pos = self.centre.copy()
         self.hist: deque = deque(maxlen=90)
         self.last_t: Optional[float] = None
@@ -437,7 +438,7 @@ class CursorEngine:
         return f
 
     def predict(self, feats) -> np.ndarray:
-        p = self.mapper.predict(feats) + self.offset
+        p = self.mapper.predict(feats) + self.offset + self.drag_offset
         return self.centre + self.gain * (p - self.centre)
 
     def update(self, t, feats) -> np.ndarray:
@@ -474,11 +475,25 @@ class CursorEngine:
         """Treat the current pose as 'looking at the screen centre'."""
         f = np.asarray(feats, float).copy()
         self._feats = f.copy()
+        self.drag_offset[:] = 0.0
         self.offset = self.centre - self.mapper.predict(f)
         self.filt.reset()
         self.hist.clear()
         self.bubble = self.centre.copy()
         self.pos = self.centre.copy()
+
+    def begin_drag(self, t, feats):
+        """Pin predictions to self.pos at drag onset so eye squint adds zero jump."""
+        f = self._smooth_feats(feats)
+        raw = self.centre + self.gain * (self.mapper.predict(f) + self.offset - self.centre)
+        g = self.gain if abs(self.gain) > 1e-6 else 1.0
+        self.drag_offset = (self.pos - raw) / g
+        self.release(t)
+
+    def end_drag(self, t):
+        """Clear temporary drag bias and resume normal tracking smoothly."""
+        self.drag_offset[:] = 0.0
+        self.release(t)
 
     def rewind(self, t_back):
         """Jump back to where the cursor was just before a blink/wink started."""
@@ -506,54 +521,118 @@ class CursorEngine:
 # gesture detectors
 # --------------------------------------------------------------------------- #
 class WinkDetector:
-    """Primary wink clicks at frames 7/14/21; secondary wink clicks once."""
+    """Primary wink clicks at frames 7/14/21; secondary wink short hold right-clicks, long hold drags."""
 
-    def __init__(self, prof, long_hold=0.18, min_frames=2,
-                 freeze_thr=0.30, settle=0.10, pause_hold=1.2):
+    def __init__(self, prof, long_hold=0.18, drag_hold=0.55, min_frames=2,
+                 freeze_thr=0.30, settle=0.10, pause_hold=1.2,
+                 right_click_enabled=True, eye_drag_enabled=True, drag_open_frames=3):
         self.p = prof
         self.long_hold = long_hold
+        self.drag_hold = max(float(drag_hold), self.long_hold + 0.10)
         self.min_frames = min_frames
-        self.freeze_thr, self.settle, self.pause_hold = freeze_thr, settle, pause_hold
+        self.freeze_thr, self.settle, self.pause_hold = float(freeze_thr), settle, pause_hold
+        self.right_click_enabled = bool(right_click_enabled)
+        self.eye_drag_enabled = bool(eye_drag_enabled)
+        self.drag_open_frames = max(1, int(drag_open_frames))
         self.pause_armed = True
         self.clear()
 
     def clear(self):
-        self.state = {s: {"since": None, "frames": 0, "fired_long": False, "peak": 0.0}
-                      for s in ("left", "right")}
+        self.state = {
+            "left": {"since": None, "frames": 0, "fired_long": False, "peak": 0.0},
+            "right": {"since": None, "frames": 0, "fired_long": False, "armed_click": False,
+                      "dragging": False, "open_frames": 0, "peak": 0.0},
+        }
         self.last_closed = -1e9
         self.both_since: Optional[float] = None
 
+    @property
+    def is_eye_dragging(self) -> bool:
+        return bool(self.state["right"]["dragging"])
+
+    def cancel_drag(self):
+        self.state["right"].update(since=None, frames=0, fired_long=False, armed_click=False,
+                                   dragging=False, open_frames=0, peak=0.0)
+
     def update(self, t, bl, br) -> list[tuple[str, bool]]:
         events = []
-        for side, (me, other) in {"left": (bl, br), "right": (br, bl)}.items():
-            cfg, st = self.p[side], self.state[side]
-            cond = (cfg["enabled"] and me >= cfg["close"] and other <= cfg["other_max"]
-                    and (me - other) >= 0.20)
-            if cond:
-                if st["since"] is None:
-                    st["since"], st["frames"] = t, 0
-                st["frames"] += 1
-                st["peak"] = max(st["peak"], me)
-                dur = t - st["since"]
-                if side == "left":
-                    if st["frames"] in (7, 14, 21):
-                        events.append((side, True))
-                elif not st["fired_long"] and dur >= self.long_hold and st["frames"] >= self.min_frames:
-                    st["fired_long"] = True
-                    events.append((side, True))
 
-            elif st["since"] is not None:
-                # Re-arm as soon as eye relaxes or the other eye closes too much
+        # Secondary eye ("right"): short hold -> right click on release; sustained hold -> left-button drag
+        cfg_r, st_r = self.p["right"], self.state["right"]
+        if st_r["dragging"]:
+            if br < cfg_r["close"] * 0.65:
+                st_r["open_frames"] += 1
+                if st_r["open_frames"] >= self.drag_open_frames:
+                    events.append(("drag_end", True))
+                    self.cancel_drag()
+                    self.last_closed = t
+            else:
+                st_r["open_frames"] = 0
+                st_r["peak"] = max(st_r["peak"], br)
+        else:
+            active_sec = cfg_r["enabled"] and (self.right_click_enabled or self.eye_drag_enabled)
+            cond_r = (active_sec and br >= cfg_r["close"] and bl <= cfg_r["other_max"]
+                      and (br - bl) >= 0.20)
+            if cond_r:
+                if st_r["since"] is None:
+                    st_r["since"], st_r["frames"] = t, 0
+                st_r["frames"] += 1
+                st_r["peak"] = max(st_r["peak"], br)
+                dur = t - st_r["since"]
+                if self.eye_drag_enabled and dur >= self.drag_hold and st_r["frames"] >= self.min_frames:
+                    st_r["dragging"] = True
+                    st_r["armed_click"] = False
+                    st_r["open_frames"] = 0
+                    self.last_closed = -1e9
+                    events.append(("drag_start", True))
+                elif self.right_click_enabled and dur >= self.long_hold and st_r["frames"] >= self.min_frames:
+                    if self.eye_drag_enabled:
+                        st_r["armed_click"] = True
+                    elif not st_r["fired_long"]:
+                        st_r["fired_long"] = True
+                        events.append(("right", True))
+            elif st_r["since"] is not None:
+                both_closed = bl > cfg_r["other_max"]
                 reopened = (
-                    me < cfg["close"] * 0.85
-                    or me < st["peak"] - 0.15
-                    or other > cfg["other_max"]
-                    or (me - other) < 0.14
+                    br < cfg_r["close"] * 0.85
+                    or br < st_r["peak"] - 0.15
+                    or both_closed
+                    or (br - bl) < 0.14
                 )
                 if reopened:
-                    st.update(since=None, frames=0, fired_long=False, peak=0.0)
+                    if self.eye_drag_enabled and self.right_click_enabled and st_r["armed_click"] and not both_closed:
+                        events.append(("right", True))
+                    self.cancel_drag()
 
-        if max(bl, br) >= self.freeze_thr:
+        # Primary eye ("left"): suppressed while secondary-eye drag is active
+        cfg_l, st_l = self.p["left"], self.state["left"]
+        if st_r["dragging"]:
+            st_l.update(since=None, frames=0, fired_long=False, peak=0.0)
+        else:
+            cond_l = (cfg_l["enabled"] and bl >= cfg_l["close"] and br <= cfg_l["other_max"]
+                      and (bl - br) >= 0.20)
+            if cond_l:
+                if st_l["since"] is None:
+                    st_l["since"], st_l["frames"] = t, 0
+                st_l["frames"] += 1
+                st_l["peak"] = max(st_l["peak"], bl)
+                if st_l["frames"] in (7, 14, 21):
+                    events.append(("left", True))
+            elif st_l["since"] is not None:
+                reopened = (
+                    bl < cfg_l["close"] * 0.85
+                    or bl < st_l["peak"] - 0.15
+                    or br > cfg_l["other_max"]
+                    or (bl - br) < 0.14
+                )
+                if reopened:
+                    st_l.update(since=None, frames=0, fired_long=False, peak=0.0)
+
+        # Phase-aware freeze: unfreeze during active drag except for open-eye blinks or drop confirmation
+        if st_r["dragging"]:
+            if st_r["open_frames"] > 0 or bl >= self.freeze_thr:
+                self.last_closed = t
+        elif max(bl, br) >= self.freeze_thr:
             self.last_closed = t
 
         if min(bl, br) >= 0.6:                          # both eyes held shut -> pause
@@ -831,12 +910,16 @@ class Mouse:
         self.pg.click(button=button, _pause=False)
 
     def down(self, button="left"):
-        if not self.dry:
-            self.pg.mouseDown(button=button, _pause=False)
+        if self.dry:
+            print(f"[DRY RUN] Mouse down {button} at ({self.x}, {self.y})")
+            return
+        self.pg.mouseDown(button=button, _pause=False)
 
     def up(self, button="left"):
-        if not self.dry:
-            self.pg.mouseUp(button=button, _pause=False)
+        if self.dry:
+            print(f"[DRY RUN] Mouse up {button} at ({self.x}, {self.y})")
+            return
+        self.pg.mouseUp(button=button, _pause=False)
 
 
 class Controls:
@@ -950,8 +1033,8 @@ class Preview:
         sw, sh = hud.screen
         cv2.circle(img, (x0 + int(hud.pos[0] / max(sw - 1, 1) * mw),
                          y0 + int(hud.pos[1] / max(sh - 1, 1) * mh)), 4, (0, 0, 255), -1)
-        put_text(img, "c: centre | r: recalibrate | v: voice | wink: click at 7/14/21 frames",
-                 (8, 84), 0.36)
+        put_text(img, "c: centre | r: recal | v: voice | 7/14/21f click | hold 2nd eye: drag",
+                 (8, 84), 0.35)
         if hud.voice:
             vcol = (0, 220, 0) if "LISTENING" in hud.voice else (0, 165, 255)
             put_text(img, hud.voice, (8, 102), 0.42, vcol, 1)
@@ -994,11 +1077,15 @@ def parse_args(argv=None):
     p.add_argument("--deadzone", type=float, default=0.12, help="joystick: neutral zone (0..0.9)")
     p.add_argument("--long-hold", type=float, default=0.18,
                    help="seconds the secondary eye must stay closed for a single right click")
+    p.add_argument("--drag-hold", type=float, default=0.55,
+                   help="seconds the secondary eye must stay closed to start dragging")
     p.add_argument("--right", action="store_true",
                    help="swap eyes: RIGHT-eye wink = left click, LEFT-eye wink = right click")
     p.add_argument("--pause-hold", type=float, default=1.2,
                    help="seconds both eyes must be shut to toggle pause")
     p.add_argument("--no-right-click", action="store_true", help="disable right-wink = right click")
+    p.add_argument("--no-eye-drag", action="store_true",
+                   help="disable holding the secondary eye to drag")
     p.add_argument("--mouth-drag", action="store_true", help="open mouth ~0.3 s to toggle drag-lock")
     p.add_argument("--recalibrate", action="store_true")
     p.add_argument("--no-preview", action="store_true")
@@ -1032,9 +1119,14 @@ def make_wink(profile, args) -> WinkDetector:
     wp = copy.deepcopy(profile["wink"])
     if args.right:                                  # swap roles AND per-eye thresholds
         wp["left"], wp["right"] = wp["right"], wp["left"]
-    if args.no_right_click:
-        wp["right"]["enabled"] = False
-    return WinkDetector(wp, long_hold=args.long_hold, pause_hold=args.pause_hold)
+    return WinkDetector(
+        wp,
+        long_hold=args.long_hold,
+        drag_hold=args.drag_hold,
+        pause_hold=args.pause_hold,
+        right_click_enabled=not args.no_right_click,
+        eye_drag_enabled=not args.no_eye_drag,
+    )
 
 
 def run(args, *, on_calibrated=None):
@@ -1048,13 +1140,18 @@ def run(args, *, on_calibrated=None):
     hotkeys = None
     preview = None
     dragging = False
+    drag_source: Optional[str] = None
     voice = None
 
-    def release_drag():
-        nonlocal dragging
+    def release_drag(t=None):
+        nonlocal dragging, drag_source
         if dragging:
             mouse.up()
             dragging = False
+            if drag_source == "eye":
+                wink.cancel_drag()
+                engine.end_drag(time.perf_counter() if t is None else t)
+            drag_source = None
 
     try:
         tracker = FaceTracker(model)
@@ -1121,7 +1218,7 @@ def run(args, *, on_calibrated=None):
                 paused = not paused
                 beep(not paused)
                 if paused:
-                    release_drag()
+                    release_drag(now)
                 else:
                     engine.release(now)
                 status_str = "PAUSED" if paused else "ACTIVE"
@@ -1132,18 +1229,22 @@ def run(args, *, on_calibrated=None):
                     voice.engine.cancel_dictation()
                 print(f"[VOICE] {'PAUSED' if voice.engine.paused else 'LISTENING'}")
             if ctl.take("control"):
+                release_drag(now)
                 engine.control = CONTROL_ORDER[(CONTROL_ORDER.index(engine.control) + 1) % 2]
                 engine.filt.reset()
             if ctl.take("input"):
+                release_drag(now)
                 input_name = INPUT_ORDER[(INPUT_ORDER.index(input_name) + 1) % 3]
                 engine.mapper = Mapper().fit(F, P, INPUT_SETS[input_name])
                 engine.filt.reset()
             if ctl.take("reset") or ctl.take("recenter"):
+                release_drag(now)
                 if obs is not None:
                     engine.recenter(obs.features())
                 else:
                     engine.pos[:] = engine.centre
                     engine.bubble[:] = engine.centre
+                    engine.drag_offset[:] = 0.0
                     engine.hist.clear()
                     engine._feats = None
                     engine.filt.reset()
@@ -1156,7 +1257,7 @@ def run(args, *, on_calibrated=None):
 
             for cmd in ("recal", "wink"):
                 if ctl.take(cmd):
-                    release_drag()
+                    release_drag(now)
                     try:
                         profile = ensure_calibration(profile, cam, tracker, W, H,
                                                      force_pose=(cmd == "recal"),
@@ -1166,6 +1267,7 @@ def run(args, *, on_calibrated=None):
                         engine.mapper = build_mapper(F, P, W, H, input_name)[0]
                         if cmd == "recal":
                             engine.offset[:] = 0.0
+                            engine.drag_offset[:] = 0.0
                             engine.hist.clear()
                             engine._feats = None
                         engine.filt.reset()
@@ -1202,11 +1304,11 @@ def run(args, *, on_calibrated=None):
             state = "TRACKING"
             frozen = False
             if obs is None:
-                wink.clear()
                 state = "NO FACE"
                 lost_since = lost_since or now
-                if now - lost_since > 0.5:
-                    release_drag()
+                if now - lost_since > 0.45:
+                    release_drag(now)
+                    wink.clear()
                 if now - lost_since > 1.0:
                     engine.filt.reset()
             else:
@@ -1217,7 +1319,7 @@ def run(args, *, on_calibrated=None):
                     paused = not paused
                     beep(not paused)
                     if paused:
-                        release_drag()
+                        release_drag(now)
                     else:
                         engine.release(now)
                     status_str = "PAUSED" if paused else "ACTIVE"
@@ -1227,7 +1329,32 @@ def run(args, *, on_calibrated=None):
                 frozen = wink.frozen(now)
 
                 if not paused:
-                    if frozen:
+                    drag_started = False
+                    for side, _ in events:
+                        if side == "drag_start" and not dragging:
+                            dx, dy = int(round(engine.pos[0])), int(round(engine.pos[1]))
+                            mouse.move(dx, dy)
+                            last_sent = (dx, dy)
+                            mouse.down("left")
+                            dragging, drag_source = True, "eye"
+                            engine.begin_drag(now, obs.features())
+                            beep(high=True)
+                            flash_text, flash_until = "DRAG ON", now + 0.6
+                            drag_started = True
+                        elif side == "drag_end" and dragging and drag_source == "eye":
+                            engine.rewind(now - 0.08)
+                            dx, dy = int(round(engine.pos[0])), int(round(engine.pos[1]))
+                            mouse.move(dx, dy)
+                            last_sent = (dx, dy)
+                            mouse.up("left")
+                            dragging, drag_source = False, None
+                            engine.end_drag(now)
+                            beep(high=False)
+                            flash_text, flash_until = "DRAG OFF", now + 0.6
+
+                    if drag_started:
+                        pass
+                    elif frozen:
                         if not was_frozen:
                             engine.rewind(now - 0.10)
                             rx, ry = int(round(engine.pos[0])), int(round(engine.pos[1]))
@@ -1252,9 +1379,14 @@ def run(args, *, on_calibrated=None):
                             flash_text, flash_until = click_name, now + 0.6
 
                     if mouth is not None and mouth.update(now, obs.jaw):
-                        dragging = not dragging
-                        (mouse.down if dragging else mouse.up)()
-                        flash_text, flash_until = ("DRAG ON" if dragging else "DRAG OFF"), now + 0.6
+                        if not dragging:
+                            mouse.down()
+                            dragging, drag_source = True, "mouth"
+                            flash_text, flash_until = "DRAG ON", now + 0.6
+                        elif drag_source == "mouth":
+                            mouse.up()
+                            dragging, drag_source = False, None
+                            flash_text, flash_until = "DRAG OFF", now + 0.6
                 was_frozen = frozen
 
             # ---------------- preview ---------------------------------------------

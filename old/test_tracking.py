@@ -277,6 +277,101 @@ class MiscTrackingTests(unittest.TestCase):
         args = parse_args([])
         self.assertEqual(args.whisper_model, "distil-medium.en")
         self.assertEqual(args.dictation_gap, 1.0)
+        self.assertEqual(args.drag_hold, 0.55)
+        self.assertFalse(args.no_eye_drag)
+
+
+class EyeDragTests(unittest.TestCase):
+    def _make_detector(self, **kwargs):
+        return WinkDetector(copy.deepcopy(DEFAULT_WINK), long_hold=0.18, drag_hold=0.55,
+                              min_frames=2, **kwargs)
+
+    def test_secondary_short_hold_right_clicks_on_clean_release(self):
+        det = self._make_detector()
+        # Hold secondary (right) eye past long_hold (0.18s) but below drag_hold (0.55s)
+        self.assertEqual(det.update(1.00, 0.05, 0.85), [])
+        self.assertEqual(det.update(1.22, 0.05, 0.85), [])   # armed, not fired yet
+        self.assertTrue(det.state["right"]["armed_click"])
+        # Clean reopen fires right-click
+        self.assertEqual(det.update(1.26, 0.05, 0.05), [("right", True)])
+        self.assertFalse(det.is_eye_dragging)
+
+    def test_secondary_armed_right_click_cancelled_when_both_eyes_close(self):
+        det = self._make_detector()
+        det.update(1.00, 0.05, 0.85)
+        det.update(1.22, 0.05, 0.85)
+        self.assertTrue(det.state["right"]["armed_click"])
+        # Closing primary eye too must cancel rather than right-clicking
+        self.assertEqual(det.update(1.26, 0.80, 0.85), [])
+        self.assertFalse(det.state["right"]["armed_click"])
+
+    def test_secondary_long_hold_starts_drag_unfreezes_and_resists_open_eye_blinks(self):
+        det = self._make_detector()
+        t = 1.00
+        det.update(t, 0.05, 0.85)
+        self.assertTrue(det.frozen(t))
+        t = 1.25
+        self.assertEqual(det.update(t, 0.05, 0.85), [])  # still < 0.55s
+        t = 1.56
+        ev = det.update(t, 0.05, 0.85)
+        self.assertEqual(ev, [("drag_start", True)])
+        self.assertTrue(det.is_eye_dragging)
+        self.assertFalse(det.frozen(t))                  # unfreezes immediately on drag start
+
+        # Natural blink on open primary eye (bl) briefly freezes cursor without dropping drag or clicking
+        for step in range(1, 9):
+            t += 0.03
+            ev = det.update(t, 0.85, 0.85)
+            self.assertEqual(ev, [])
+            self.assertTrue(det.is_eye_dragging)
+            self.assertTrue(det.frozen(t))
+
+        # Reopen secondary eye -> freezes on first open-confirm frames, drops on drag_open_frames (3)
+        t += 0.03
+        self.assertEqual(det.update(t, 0.05, 0.05), [])
+        self.assertTrue(det.is_eye_dragging)
+        self.assertTrue(det.frozen(t))
+        t += 0.03
+        self.assertEqual(det.update(t, 0.05, 0.05), [])
+        self.assertTrue(det.is_eye_dragging)
+        t += 0.03
+        self.assertEqual(det.update(t, 0.05, 0.05), [("drag_end", True)])
+        self.assertFalse(det.is_eye_dragging)
+        self.assertTrue(det.frozen(t))                   # settles after drop
+
+    def test_both_eyes_closed_during_drag_still_triggers_pause(self):
+        det = self._make_detector(pause_hold=0.5)
+        det.update(1.00, 0.05, 0.85)
+        self.assertEqual(det.update(1.60, 0.05, 0.85), [("drag_start", True)])
+        self.assertEqual(det.update(1.70, 0.85, 0.85), [])
+        ev = det.update(2.25, 0.85, 0.85)
+        self.assertEqual(ev, [("toggle_pause", False)])
+
+    def test_no_right_click_and_no_eye_drag_are_independent(self):
+        # --no-right-click: right click suppressed, eye drag still works
+        det_drag_only = self._make_detector(right_click_enabled=False, eye_drag_enabled=True)
+        det_drag_only.update(1.00, 0.05, 0.85)
+        det_drag_only.update(1.22, 0.05, 0.85)
+        self.assertEqual(det_drag_only.update(1.26, 0.05, 0.05), [])
+        det_drag_only.update(2.00, 0.05, 0.85)
+        self.assertEqual(det_drag_only.update(2.60, 0.05, 0.85), [("drag_start", True)])
+
+        # --no-eye-drag: right click fires immediately at long_hold, drag never starts
+        det_click_only = self._make_detector(right_click_enabled=True, eye_drag_enabled=False)
+        det_click_only.update(1.00, 0.05, 0.85)
+        self.assertEqual(det_click_only.update(1.22, 0.05, 0.85), [("right", True)])
+        self.assertEqual(det_click_only.update(1.65, 0.05, 0.85), [])
+        self.assertFalse(det_click_only.is_eye_dragging)
+
+    def test_cursor_engine_begin_and_end_drag_offset(self):
+        eng = CursorEngine(1920, 1080, _LinearMapper(1920, 1080), gain=1.5)
+        eng.pos[:] = [700.0, 500.0]
+        squinted_feats = [20.0, -10.0, 0.0, 0.0]
+        eng.begin_drag(2.0, squinted_feats)
+        np.testing.assert_allclose(eng.predict(squinted_feats), [700.0, 500.0])
+
+        eng.end_drag(3.0)
+        np.testing.assert_allclose(eng.drag_offset, [0.0, 0.0])
 
 
 if __name__ == "__main__":
