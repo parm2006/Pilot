@@ -632,6 +632,7 @@ class VoiceEngine(threading.Thread):
         self._utt: list[bytes] = []
         self._in_speech = False
         self._was_muted = False
+        self._mic_stall_s = 3.5
         self.whisper_model, self.dictation_gap = whisper_model, dictation_gap
         self.whisper = None
         self._whisper_loading = False
@@ -846,6 +847,15 @@ class VoiceEngine(threading.Thread):
                 self.reload()
         self._pre, self._utt, self._in_speech = [], [], False
 
+    @staticmethod
+    def _refresh_audio_backend(sd):
+        try:
+            if hasattr(sd, "_terminate") and hasattr(sd, "_initialize"):
+                sd._terminate()
+                sd._initialize()
+        except Exception:  # noqa: BLE001
+            pass
+
     def run(self):
         try:
             import sounddevice as sd
@@ -860,45 +870,96 @@ class VoiceEngine(threading.Thread):
             self._KR = KaldiRecognizer
             self.model = Model(str(ensure_vosk_model(self.model_path)))
             self._build()
+        except Exception as e:  # noqa: BLE001
+            self.error = str(e)
+            self.status = "OFF"
+            print(f"[voice] could not initialize speech engine: {e}")
+            return
+
+        with self._dictation_lock:
+            should_load_whisper = self.whisper is None and not self._whisper_loading
+            if should_load_whisper:
+                self._whisper_loading = True
+        if should_load_whisper:
+            threading.Thread(target=self._load_whisper, daemon=True, name="whisper-load").start()
+
+        mic_backoff = 0.5
+        announced_listen = False
+        while not self._halt.is_set():
             q: queue.Queue = queue.Queue(maxsize=200)
+            last_audio = [time.monotonic()]
+            got_audio = [False]
 
             def callback(indata, frames, t, status):  # noqa: ARG001
+                last_audio[0] = time.monotonic()
+                got_audio[0] = True
                 try:
                     q.put_nowait(bytes(indata))
                 except queue.Full:
                     pass
 
-            stream = sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCK, device=self.mic,
-                                       dtype="int16", channels=1, callback=callback)
-            device = sd.query_devices(stream.device, "input")
-            print(f"[voice] microphone: {device['name']} ({SAMPLE_RATE} Hz)", flush=True)
-        except Exception as e:  # noqa: BLE001
-            self.error = str(e)
-            self.status = "OFF"
-            print(f"[voice] could not start: {e}")
-            return
-        with stream:
-            print(f"[voice] listening ({len(self.router.table)} phrases). "
-                  f"Say 'pause listener' / 'stop listener'.")
-            with self._dictation_lock:
-                should_load_whisper = self.whisper is None and not self._whisper_loading
-                if should_load_whisper:
-                    self._whisper_loading = True
-            if should_load_whisper:
-                threading.Thread(target=self._load_whisper, daemon=True, name="whisper-load").start()
-            while not self._halt.is_set():
+            try:
+                stream = sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCK, device=self.mic,
+                                           dtype="int16", channels=1, callback=callback)
                 try:
-                    data = q.get(timeout=0.2)
-                except queue.Empty:
-                    try:
-                        self._poll_dictation()
-                    except Exception as e:  # noqa: BLE001
-                        print(f"[voice] error: {e}")
-                    continue
-                try:
-                    self._step(data)
-                except Exception as e:  # noqa: BLE001
-                    print(f"[voice] error: {e}")
+                    device = sd.query_devices(stream.device, "input")
+                    dev_name = device["name"]
+                except Exception:  # noqa: BLE001
+                    dev_name = "default"
+                print(f"[voice] microphone: {dev_name} ({SAMPLE_RATE} Hz)", flush=True)
+            except Exception as e:  # noqa: BLE001
+                self.error = str(e)
+                self.status = "RECONNECTING MIC"
+                print(f"[voice] microphone unavailable ({e}); retrying in {mic_backoff:.1f}s ...", flush=True)
+                self._poll_dictation()
+                if self._halt.wait(mic_backoff):
+                    break
+                mic_backoff = min(mic_backoff * 2.0, 5.0)
+                self._refresh_audio_backend(sd)
+                continue
+
+            reconnecting = False
+            try:
+                with stream:
+                    self.error = None
+                    if not announced_listen:
+                        print(f"[voice] listening ({len(self.router.table)} phrases). "
+                              f"Say 'pause listener' / 'stop listener'.")
+                        announced_listen = True
+                    while not self._halt.is_set():
+                        try:
+                            data = q.get(timeout=0.2)
+                        except queue.Empty:
+                            try:
+                                self._poll_dictation()
+                            except Exception as e:  # noqa: BLE001
+                                print(f"[voice] error: {e}")
+                            active = bool(getattr(stream, "active", True))
+                            if not active or (time.monotonic() - last_audio[0]) > self._mic_stall_s:
+                                print("[voice] microphone stream lost; reconnecting ...", flush=True)
+                                reconnecting = True
+                                break
+                            continue
+                        if got_audio[0]:
+                            mic_backoff = 0.5
+                        try:
+                            self._step(data)
+                        except Exception as e:  # noqa: BLE001
+                            print(f"[voice] error: {e}")
+            except Exception as e:  # noqa: BLE001
+                self.error = str(e)
+                print(f"[voice] microphone error: {e}", flush=True)
+                reconnecting = True
+
+            if self._halt.is_set():
+                break
+            if reconnecting:
+                self.cancel_dictation()
+                self.status = "RECONNECTING MIC"
+                if self._halt.wait(mic_backoff):
+                    break
+                mic_backoff = min(mic_backoff * 2.0, 5.0)
+                self._refresh_audio_backend(sd)
         self.status = "OFF"
 
     def _step(self, data: bytes):

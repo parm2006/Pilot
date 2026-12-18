@@ -96,13 +96,21 @@ def _write_run_value(command_line):
         winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, command_line)
 
 
+def stop_wake_listener(timeout_ms=2500):
+    if not _signal_wake_stop():
+        return False
+    with session_lock(WAKE_LOCK, timeout_ms=timeout_ms):
+        pass
+    return True
+
+
 def disable_wake():
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, access=winreg.KEY_SET_VALUE) as key:
             winreg.DeleteValue(key, RUN_VALUE)
     except FileNotFoundError:
         pass
-    _signal_wake_stop()
+    stop_wake_listener(timeout_ms=1000)
 
 
 def configure_wake(enabled):

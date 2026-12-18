@@ -60,6 +60,7 @@ import cv2
 import numpy as np
 
 from pilot_paths import APP_DIR, cached_data, migrate_settings
+from pilot_snap import ClickSnapper
 
 try:
     from pilot_voice import VoiceSystem
@@ -89,6 +90,7 @@ FEATURE_FLOOR = np.array([0.5, 0.5, 0.004, 0.004])   # min std used when normali
 INPUT_SETS = {"head": [0, 1], "eyes": [2, 3], "hybrid": [0, 1, 2, 3]}
 INPUT_ORDER = ["head", "eyes", "hybrid"]
 CONTROL_ORDER = ["absolute", "joystick"]
+NIGHT_MODES = ["auto", "on", "off"]
 
 # 3x3 calibration grid as screen fractions. The webcam is top-middle, so
 # "look into the camera" is (0.5, 0.0).
@@ -173,17 +175,64 @@ def ensure_model() -> Path:
     return MODEL_PATH
 
 
-def open_camera(index: int, width: int, height: int):
+def open_camera_optional(index: int, width: int, height: int):
     backend = cv2.CAP_DSHOW if sys.platform.startswith("win") else cv2.CAP_ANY
     cap = cv2.VideoCapture(index, backend)
     if not cap.isOpened():
-        sys.exit(f"Cannot open camera {index}. Try --camera 1, and close other apps using the webcam.")
+        cap.release()
+        return None
     cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*"MJPG"))
     cap.set(cv2.CAP_PROP_FRAME_WIDTH, width)
     cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
     cap.set(cv2.CAP_PROP_FPS, 30)
     cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
     return cap
+
+
+def open_camera(index: int, width: int, height: int):
+    cap = open_camera_optional(index, width, height)
+    if cap is None:
+        sys.exit(f"Cannot open camera {index}. Try --camera 1, and close other apps using the webcam.")
+    return cap
+
+
+class NightEnhancer:
+    """Fast adaptive low-light lift (gamma + CLAHE on Y channel) for dim rooms."""
+
+    def __init__(self, mode: str = "auto", dark_thr: float = 85.0):
+        self.mode = mode if mode in NIGHT_MODES else "auto"
+        self.dark_thr = float(dark_thr)
+        self._clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(8, 8))
+        self._lut_gamma: Optional[float] = None
+        self._lut: Optional[np.ndarray] = None
+
+    def cycle(self) -> str:
+        self.mode = NIGHT_MODES[(NIGHT_MODES.index(self.mode) + 1) % len(NIGHT_MODES)]
+        return self.mode
+
+    def _get_lut(self, gamma: float) -> np.ndarray:
+        key = round(gamma, 2)
+        if self._lut_gamma != key or self._lut is None:
+            self._lut_gamma = key
+            self._lut = np.array(
+                [int(round(((i / 255.0) ** key) * 255.0)) for i in range(256)],
+                dtype=np.uint8,
+            )
+        return self._lut
+
+    def enhance(self, frame_bgr: np.ndarray) -> tuple[np.ndarray, bool]:
+        if self.mode == "off" or frame_bgr is None or frame_bgr.size == 0:
+            return frame_bgr, False
+        sub = frame_bgr[::8, ::8]
+        mean_luma = float(0.114 * sub[:, :, 0].mean() + 0.587 * sub[:, :, 1].mean() + 0.299 * sub[:, :, 2].mean())
+        if self.mode == "auto" and mean_luma >= self.dark_thr:
+            return frame_bgr, False
+        ycrcb = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2YCrCb)
+        denom = math.log(clamp(mean_luma, 8.0, 220.0) / 255.0)
+        gamma = clamp(math.log(122.0 / 255.0) / denom, 0.35, 0.92)
+        y = cv2.LUT(ycrcb[:, :, 0], self._get_lut(gamma))
+        ycrcb[:, :, 0] = self._clahe.apply(y)
+        return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR), True
 
 
 def read_frame(cam):
@@ -726,13 +775,15 @@ def draw_point_screen(img, mx, my, title, subtitle, idx, total, el, face_ok):
     return img
 
 
-def capture_point(ui, cam, tracker, mx, my, title, subtitle, idx, total):
+def capture_point(ui, cam, tracker, mx, my, title, subtitle, idx, total, enhancer=None):
     t0 = time.perf_counter()
     got = []
     while True:
         frame = read_frame(cam)
         now = time.perf_counter()
         el = now - t0
+        if frame is not None and enhancer is not None:
+            frame, _ = enhancer.enhance(frame)
         obs = tracker.process(frame, now) if frame is not None else None
         ok = obs is not None and obs.gaze_fresh and max(obs.blink_l, obs.blink_r) < 0.4
         if el >= SETTLE_S and ok:
@@ -743,7 +794,7 @@ def capture_point(ui, cam, tracker, mx, my, title, subtitle, idx, total):
     return np.median(np.array(got), axis=0) if len(got) >= 8 else None
 
 
-def calibrate_pose(ui, cam, tracker, W, H):
+def calibrate_pose(ui, cam, tracker, W, H, enhancer=None):
     print("Calibration 1/2: follow the dots. Point your NOSE at each dot and keep your eyes on it.")
     inset = int(40 * H / 1080.0) + 10
     F, P = [], []
@@ -754,7 +805,7 @@ def calibrate_pose(ui, cam, tracker, W, H):
                if i == 0 else "Turn / tilt your head so your nose points at the dot, eyes on it.")
         feat = None
         for _ in range(3):
-            feat = capture_point(ui, cam, tracker, mx, my, label, sub, i, len(CAL_POINTS))
+            feat = capture_point(ui, cam, tracker, mx, my, label, sub, i, len(CAL_POINTS), enhancer=enhancer)
             if feat is not None:
                 break
         if feat is None:
@@ -769,7 +820,7 @@ def calibrate_pose(ui, cam, tracker, W, H):
     return F, P
 
 
-def calibrate_wink(ui, cam, tracker):
+def calibrate_wink(ui, cam, tracker, enhancer=None):
     print("Calibration 2/2: wink test.")
     prev_swap = tracker.swap_eyes
     new_swap = prev_swap
@@ -786,6 +837,8 @@ def calibrate_wink(ui, cam, tracker):
                 frame = read_frame(cam)
                 now = time.perf_counter()
                 el = now - t0
+                if frame is not None and enhancer is not None:
+                    frame, _ = enhancer.enhance(frame)
                 obs = tracker.process(frame, now) if frame is not None else None
                 img = ui.blank()
                 s = ui.H / 1080.0
@@ -842,7 +895,7 @@ def save_profile(d: dict):
     tmp.replace(PROFILE_PATH)
 
 
-def ensure_calibration(profile, cam, tracker, W, H, force_pose=False, force_wink=False):
+def ensure_calibration(profile, cam, tracker, W, H, force_pose=False, force_wink=False, enhancer=None):
     need_pose = force_pose or "F" not in profile
     need_wink = force_wink or "wink" not in profile
     if not (need_pose or need_wink):
@@ -850,10 +903,10 @@ def ensure_calibration(profile, cam, tracker, W, H, force_pose=False, force_wink
     ui = Fullscreen(W, H)
     try:
         if need_pose:
-            F, P = calibrate_pose(ui, cam, tracker, W, H)
+            F, P = calibrate_pose(ui, cam, tracker, W, H, enhancer=enhancer)
             profile["F"], profile["P"] = F.tolist(), P.tolist()
         if need_wink:
-            profile["wink"] = calibrate_wink(ui, cam, tracker)
+            profile["wink"] = calibrate_wink(ui, cam, tracker, enhancer=enhancer)
     finally:
         ui.close()
     profile["screen"] = [W, H]
@@ -954,6 +1007,7 @@ class Hud:
     fps: float = 0.0
     dragging: bool = False
     right_swap: bool = False
+    night_active: bool = False
     voice: str = ""
     heard: str = ""
 
@@ -969,6 +1023,7 @@ KEYMAP = {
     ord("m"): "control", ord("M"): "control",
     ord("i"): "input", ord("I"): "input",
     ord("v"): "voice", ord("V"): "voice",
+    ord("n"): "night", ord("N"): "night",
 }
 
 
@@ -992,6 +1047,8 @@ class Preview:
         state_label = f"{hud.state} (SPACE: toggle)" if hud.state in ("TRACKING", "PAUSED") else hud.state
         if hud.right_swap:
             state_label += " [R-SWAP]"
+        if hud.night_active:
+            state_label += " [NIGHT]"
         put_text(img, state_label + ("  [DRAG]" if hud.dragging else ""), (8, 22), 0.65, colour, 2)
         put_text(img, f"{hud.control} | {hud.input} | {hud.fps:4.0f} fps", (8, 44), 0.5)
         if obs is not None:
@@ -1013,8 +1070,8 @@ class Preview:
         sw, sh = hud.screen
         cv2.circle(img, (x0 + int(hud.pos[0] / max(sw - 1, 1) * mw),
                          y0 + int(hud.pos[1] / max(sh - 1, 1) * mh)), 4, (0, 0, 255), -1)
-        put_text(img, "c: centre | r: recal | v: voice | 7/14/21f click | hold 2nd eye: drag",
-                 (8, 84), 0.35)
+        put_text(img, "c: centre | r: recal | n: night | v: voice | 7/14/21f click | hold 2nd eye: drag",
+                 (8, 84), 0.34)
         if hud.voice:
             vcol = (0, 220, 0) if "LISTENING" in hud.voice else (0, 165, 255)
             put_text(img, hud.voice, (8, 102), 0.42, vcol, 1)
@@ -1066,6 +1123,12 @@ def parse_args(argv=None):
     p.add_argument("--no-right-click", action="store_true", help="disable right-wink = right click")
     p.add_argument("--no-eye-drag", action="store_true",
                    help="disable holding the secondary eye to drag")
+    p.add_argument("--click-snap-radius", type=int, default=36,
+                   help="px radius to nudge clicks onto nearest clickable UI button/link (0 disables)")
+    p.add_argument("--no-click-snap", action="store_true",
+                   help="disable snapping clicks onto nearby UI Automation controls")
+    p.add_argument("--night-mode", choices=NIGHT_MODES, default="auto",
+                   help="brighten dark webcam frames before tracking (auto, on, off)")
     p.add_argument("--recalibrate", action="store_true")
     p.add_argument("--no-preview", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="track and show everything but never touch the mouse")
@@ -1120,6 +1183,10 @@ def run(args, *, on_calibrated=None):
     preview = None
     dragging = False
     voice = None
+    enhancer = NightEnhancer(args.night_mode)
+    snapper = None if (args.no_click_snap or args.click_snap_radius <= 0) else ClickSnapper(
+        radius=args.click_snap_radius
+    )
 
     def release_drag(t=None):
         nonlocal dragging
@@ -1134,7 +1201,7 @@ def run(args, *, on_calibrated=None):
         hotkeys = start_hotkeys(ctl)
         profile = {} if args.recalibrate else load_profile(W, H)
         try:
-            profile = ensure_calibration(profile, cam, tracker, W, H)
+            profile = ensure_calibration(profile, cam, tracker, W, H, enhancer=enhancer)
         except CalibrationAborted:
             print("Calibration aborted.")
             return
@@ -1158,6 +1225,9 @@ def run(args, *, on_calibrated=None):
         last_sent = None
         flash_text, flash_until = "", 0.0
         lost_since = None
+        cam_lost_since: Optional[float] = None
+        cam_retry_at = 0.0
+        cam_backoff = 0.5
         fps, prev_t = 0.0, time.perf_counter()
         hud = Hud(screen=(W, H), right_swap=args.right)
         init_state = "PAUSED" if paused else "ACTIVE"
@@ -1165,8 +1235,31 @@ def run(args, *, on_calibrated=None):
         print(f"Running. Cursor control is {init_state}{swap_str}. F7 centres, F9 recalibrates, F8 toggles pause (or c/r/SPACE in preview).")
 
         while True:
-            frame = read_frame(cam)
+            frame = read_frame(cam) if cam is not None else None
+            now = time.perf_counter()
             if frame is None:
+                cam_lost_since = cam_lost_since or now
+                if now - cam_lost_since >= 0.45:
+                    release_drag(now)
+                    wink.clear()
+                if now - cam_lost_since >= 0.75 and now >= cam_retry_at:
+                    if cam is not None:
+                        try:
+                            cam.release()
+                        except Exception:  # noqa: BLE001
+                            pass
+                        cam = None
+                    new_cam = open_camera_optional(args.camera, args.cam_width, args.cam_height)
+                    if new_cam is not None:
+                        cam = new_cam
+                        cam_lost_since = None
+                        cam_backoff = 0.5
+                        engine.filt.reset()
+                        flash_text, flash_until = "CAMERA RECONNECTED", now + 1.0
+                        print("[CAMERA] Reconnected.")
+                    else:
+                        cam_retry_at = now + cam_backoff
+                        cam_backoff = min(cam_backoff * 2.0, 5.0)
                 if ctl.take("quit"):
                     break
                 if preview is not None:
@@ -1181,10 +1274,12 @@ def run(args, *, on_calibrated=None):
                     if ctl.take("quit"):
                         break
                 continue
-            now = time.perf_counter()
+            cam_lost_since = None
+            cam_backoff = 0.5
             fps = 0.9 * fps + 0.1 / max(now - prev_t, 1e-3)
             prev_t = now
-            obs = tracker.process(frame, now)
+            proc_frame, night_on = enhancer.enhance(frame)
+            obs = tracker.process(proc_frame, now)
 
             # ---------------- commands (hotkeys + preview keys) -----------------
             if ctl.take("quit"):
@@ -1212,6 +1307,10 @@ def run(args, *, on_calibrated=None):
                 input_name = INPUT_ORDER[(INPUT_ORDER.index(input_name) + 1) % 3]
                 engine.mapper = Mapper().fit(F, P, INPUT_SETS[input_name])
                 engine.filt.reset()
+            if ctl.take("night"):
+                mode = enhancer.cycle()
+                flash_text, flash_until = f"NIGHT: {mode.upper()}", now + 0.8
+                print(f"[NIGHT MODE] {mode}")
             if ctl.take("reset") or ctl.take("recenter"):
                 release_drag(now)
                 if obs is not None:
@@ -1236,7 +1335,8 @@ def run(args, *, on_calibrated=None):
                     try:
                         profile = ensure_calibration(profile, cam, tracker, W, H,
                                                      force_pose=(cmd == "recal"),
-                                                     force_wink=(cmd == "wink"))
+                                                     force_wink=(cmd == "wink"),
+                                                     enhancer=enhancer)
                         tracker.swap_eyes = profile["wink"]["swap"]
                         F, P = np.array(profile["F"]), np.array(profile["P"])
                         engine.mapper = build_mapper(F, P, W, H, input_name)[0]
@@ -1260,7 +1360,7 @@ def run(args, *, on_calibrated=None):
             # ---------------- voice (+ hand mute) --------------------------------
             if voice is not None:
                 stop_all = False
-                for b in voice.pump(frame, now):
+                for b in voice.pump(proc_frame, now):
                     if b == "stop_all":
                         stop_all = True
                     elif b == "pause_pilot" and not paused:
@@ -1347,6 +1447,11 @@ def run(args, *, on_calibrated=None):
 
                     for side, _ in events:
                         if side in ("left", "right"):
+                            if snapper is not None and not dragging:
+                                sx, sy, snapped = snapper.snap(mouse.x, mouse.y, W, H)
+                                if snapped:
+                                    mouse.move(sx, sy)
+                                    last_sent = (sx, sy)
                             mouse.click(side)
                             click_name = "CLICK" if side == "left" else "RIGHT CLICK"
                             if args.right:
@@ -1363,11 +1468,12 @@ def run(args, *, on_calibrated=None):
                 hud.state, hud.control, hud.input = state, engine.control, input_name
                 hud.pos = (mouse.x, mouse.y)
                 hud.fps, hud.dragging = fps, dragging
+                hud.night_active = night_on
                 hud.flash = flash_text if now < flash_until else ""
                 hud.right_swap = args.right
                 if voice is not None:
                     hud.voice, hud.heard = voice.hud_line(), voice.hud_heard()
-                key = preview.show(preview.render(frame, obs, hud))
+                key = preview.show(preview.render(proc_frame, obs, hud))
                 if key in KEYMAP:
                     ctl.push(KEYMAP[key])
     except KeyboardInterrupt:
@@ -1375,9 +1481,15 @@ def run(args, *, on_calibrated=None):
     finally:
         if dragging:
             mouse.up()
+        if snapper is not None:
+            snapper.close()
         if voice is not None:
             voice.stop()
-        cam.release()
+        if cam is not None:
+            try:
+                cam.release()
+            except Exception:  # noqa: BLE001
+                pass
         cv2.destroyAllWindows()
         if hotkeys is not None:
             hotkeys.stop()

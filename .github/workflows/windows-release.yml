@@ -24,11 +24,13 @@ jobs:
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") {
             throw 'Release tag must match the project version'
           }
-          uv run --locked python -m unittest discover -s old -p 'test_*.py'
+          uv run --locked python -m unittest discover -s old -p 'test_*.py' -v
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          uv run --locked python -m py_compile pilot.py pilot_app.py pilot_apps.py pilot_dictation.py pilot_paths.py pilot_setup.py pilot_snap.py pilot_startup.py pilot_voice.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tokens = $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path pilot_listener.ps1), [ref]$tokens, [ref]$errors) | Out-Null
-          if ($errors) { throw ($errors -join "\n") }
+          if ($errors) { throw ($errors -join [Environment]::NewLine) }
           uv run --locked --with 'pyinstaller>=6,<7' python -m PyInstaller --noconfirm packaging/Pilot.spec
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging/Pilot.iss

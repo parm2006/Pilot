@@ -16,6 +16,7 @@ from pilot_startup import (
     DESKTOP_LOCK,
     configure_wake,
     session_lock,
+    stop_wake_listener,
     wait_for_wake_microphone,
     wake_enabled,
     wake_registered_command,
@@ -59,22 +60,27 @@ def save_preferences(preferences):
 
 def main():
     stdout, stderr = sys.stdout, sys.stderr
-    silent = sys.argv[1:] == ["--disable-wake"]
+    argv = sys.argv[1:]
+    silent = argv in (["--disable-wake"], ["--stop-wake"], ["--sync-wake"])
     try:
         with open(os.devnull, "w", encoding="utf-8") as quiet:
             sys.stdout = stdout or quiet
             sys.stderr = stderr or quiet
             try:
                 migrate_settings()
-                if silent:
+                if argv == ["--disable-wake"]:
                     change_wake_setting(False)
-                elif sys.argv[1:] == ["--wake-settings"]:
+                elif argv == ["--stop-wake"]:
+                    stop_wake_listener()
+                elif argv == ["--sync-wake"]:
+                    sync_wake_listener()
+                elif argv == ["--wake-settings"]:
                     show_wake_settings()
                 else:
                     with session_lock(DESKTOP_LOCK, timeout_ms=250) as acquired:
                         if acquired:
                             wait_for_wake_microphone()
-                            launch_desktop(start_paused="--start-paused" in sys.argv[1:])
+                            launch_desktop(start_paused="--start-paused" in argv)
             finally:
                 sys.stdout, sys.stderr = stdout, stderr
     except SystemExit as error:
@@ -118,6 +124,16 @@ def refresh_wake_registration():
     except (OSError, RuntimeError) as error:
         with hidden_tk_parent() as parent:
             messagebox.showwarning("Pilot Wake Listener", str(error), parent=parent)
+
+
+def sync_wake_listener():
+    saved = read_preferences()
+    should_enable = (saved.startup_listener if saved is not None else False) or wake_enabled()
+    if should_enable:
+        try:
+            configure_wake(True)
+        except (OSError, RuntimeError):
+            pass
 
 
 def launch_desktop(*, start_paused=False):
