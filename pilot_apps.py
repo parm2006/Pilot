@@ -33,6 +33,8 @@ BUILTIN_APPS: dict[str, tuple[str, str, str]] = {
     "calc": ("Calculator", "calc.exe", "startfile"),
     "paint": ("Paint", "mspaint.exe", "startfile"),
     "mspaint": ("Paint", "mspaint.exe", "startfile"),
+    "edge": ("Microsoft Edge", "msedge.exe", "startfile"),
+    "microsoft edge": ("Microsoft Edge", "msedge.exe", "startfile"),
     "settings": ("Settings", "ms-settings:", "startfile"),
     "windows settings": ("Settings", "ms-settings:", "startfile"),
     "file explorer": ("File Explorer", "explorer.exe", "startfile"),

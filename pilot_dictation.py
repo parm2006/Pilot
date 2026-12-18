@@ -109,11 +109,14 @@ class LocalWhisper:
 
     def transcribe(self, pcm):
         audio = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768.0
-        if audio.size:
-            audio -= audio.mean()
-            peak = float(np.max(np.abs(audio)))
-            if 0.005 < peak < 0.5:
-                audio *= min(0.8 / peak, 8.0)
+        if audio.size == 0:
+            return ""
+        audio -= audio.mean()
+        peak = float(np.max(np.abs(audio)))
+        if peak < 0.003:
+            return ""
+        if peak < 0.5:
+            audio *= min(0.8 / peak, 8.0)
         segments, _ = self.model.transcribe(audio, language="en", beam_size=5,
                                              no_speech_threshold=0.7,
                                              condition_on_previous_text=False, vad_filter=False)

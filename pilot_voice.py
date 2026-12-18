@@ -297,7 +297,10 @@ class Router:
         if entry is not None:
             label = f"open {entry.name.lower()}"
             return Resolved(label, Command(label, {"app": entry}, [], False), "app")
-        if t.split()[0] in ("control", "ctrl", "alt", "shift", "windows", "win"):
+        first = t.split()[0]
+        if first in ("control", "ctrl", "alt", "shift", "windows", "win"):
+            return None
+        if self.app_catalog is not None and first in ("open", "launch"):
             return None
         return self.fuzzy(t)
 
