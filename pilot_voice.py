@@ -44,6 +44,7 @@ from typing import Optional
 
 import numpy as np
 
+from pilot_apps import AppCatalog, AppEntry, launch_app
 from pilot_dictation import (DEFAULT_WHISPER_MODEL, LocalWhisper, SpeechBuffer,
                              foreground_window, type_text)
 from pilot_paths import APP_DIR, cached_data
@@ -61,7 +62,8 @@ BLOCK = 2000                      # samples per audio block (0.125 s)
 # --------------------------------------------------------------------------- #
 BUILTINS = {"pause_listener", "resume_listener", "stop_all", "pause_pilot", "resume_pilot",
             "recenter", "dictate", "recal", "wink", "control", "input"}
-ACTION_KINDS = ("keys", "text", "run", "scroll", "hscroll", "autoscroll", "mouse", "builtin")
+ACTION_KINDS = ("keys", "text", "run", "app", "scroll", "hscroll", "autoscroll", "mouse", "builtin")
+OPEN_APP_PREFIXES = ("open", "launch", "start")
 
 # Names accepted in commands.json -> pyautogui key names.
 KEY_ALIASES = {
@@ -113,6 +115,15 @@ def parse_combo(text: str) -> Optional[list[str]]:
     return ["ctrl", key] if key else None
 
 
+def parse_app_command(text: str, catalog: Optional[AppCatalog]) -> Optional[AppEntry]:
+    if catalog is None:
+        return None
+    parts = norm_text(text).split(maxsplit=1)
+    if len(parts) != 2 or parts[0] not in OPEN_APP_PREFIXES:
+        return None
+    return catalog.resolve(parts[1])
+
+
 # --------------------------------------------------------------------------- #
 # commands.json
 # --------------------------------------------------------------------------- #
@@ -140,7 +151,7 @@ def compile_command(phrase: str, action) -> Command:
             keys.append([norm_key(k) for k in str(combo).split("+")])
     if "builtin" in action and action["builtin"] not in BUILTINS:
         raise ValueError(f"unknown builtin '{action['builtin']}'")
-    if "mouse" in action and action["mouse"] not in ("left", "right", "middle", "double"):
+    if "mouse" in action and action["mouse"] not in ("left", "right", "middle", "double", "triple"):
         raise ValueError(f"unknown mouse action '{action['mouse']}'")
     for k in ("scroll", "hscroll", "autoscroll"):
         if k in action:
@@ -231,9 +242,11 @@ class Resolved:
 
 
 class Router:
-    def __init__(self, table, embedder=None, min_sim=0.60, margin=0.04, max_words=6, verbose=False):
+    def __init__(self, table, embedder=None, min_sim=0.60, margin=0.04, max_words=6, verbose=False,
+                 app_catalog: Optional[AppCatalog] = None):
         self.embedder, self.min_sim, self.margin = embedder, min_sim, margin
         self.max_words, self.verbose = max_words, verbose
+        self.app_catalog = app_catalog
         self.table: dict[str, Command] = {}
         self._index = None
         self.index_state = "off" if embedder is None else "building"
@@ -280,6 +293,10 @@ class Router:
             if keys:
                 label = "+".join(keys)
                 return Resolved(label, Command(label, {"keys": label}, [keys], False), "combo")
+        entry = parse_app_command(t, self.app_catalog)
+        if entry is not None:
+            label = f"open {entry.name.lower()}"
+            return Resolved(label, Command(label, {"app": entry}, [], False), "app")
         if t.split()[0] in ("control", "ctrl", "alt", "shift", "windows", "win"):
             return None
         return self.fuzzy(t)
@@ -322,9 +339,10 @@ class Actuator:
 
     AUTOSCROLL_EVERY = 0.25
 
-    def __init__(self, pg, dry=False, key_delay_ms: float = 0.0):
+    def __init__(self, pg, dry=False, key_delay_ms: float = 0.0, app_catalog: Optional[AppCatalog] = None):
         self.pg, self.dry = pg, dry
         self.key_delay_ms = max(0.0, float(key_delay_ms))
+        self.app_catalog = app_catalog
         self.auto = 0
         self._last_auto = 0.0
 
@@ -355,7 +373,8 @@ class Actuator:
         if a.get("builtin"):
             return a["builtin"]
         if self.dry:
-            print(f"[DRY RUN voice] {cmd.phrase}: {json.dumps({k: v for k, v in a.items() if k != 'aliases'})}")
+            printable = {k: (v.name if isinstance(v, AppEntry) else v) for k, v in a.items() if k != "aliases"}
+            print(f"[DRY RUN voice] {cmd.phrase}: {json.dumps(printable)}")
         if "autoscroll" in a:
             self.auto = int(a["autoscroll"])
             self._last_auto = 0.0
@@ -396,6 +415,16 @@ class Actuator:
                 subprocess.Popen([str(a["run"])] + args)
             except Exception as e:  # noqa: BLE001
                 print(f"[voice] could not run {a['run']}: {e}")
+        if "app" in a and not self.dry:
+            entry = a["app"]
+            if not isinstance(entry, AppEntry):
+                entry = (self.app_catalog.resolve(str(entry)) if self.app_catalog is not None
+                         else AppEntry(name=str(entry), target=str(entry)))
+            if entry is not None:
+                try:
+                    launch_app(entry)
+                except Exception as e:  # noqa: BLE001
+                    print(f"[voice] could not open app {entry.name}: {e}")
         if "scroll" in a:
             self._wheel(int(a["scroll"]))
         if "hscroll" in a:
@@ -405,6 +434,8 @@ class Actuator:
             try:
                 if kind == "double":
                     self.pg.doubleClick()
+                elif kind == "triple":
+                    self.pg.tripleClick()
                 else:
                     self.pg.click(button=kind)
             except Exception as e:  # noqa: BLE001
@@ -786,6 +817,8 @@ class VoiceEngine(threading.Thread):
             phrases = [p for p, c in self.router.table.items() if c.builtin in ("resume_listener", "stop_all")]
         else:
             phrases = list(self.router.table) + CONTROL_PHRASES
+            if self.router.app_catalog is not None:
+                phrases += self.router.app_catalog.grammar_phrases()
         return json.dumps(sorted(set(phrases)) + ["[unk]"])
 
     def _build(self, built_gen: Optional[int] = None):
@@ -950,6 +983,10 @@ class VoiceEngine(threading.Thread):
         norm = norm_text(raw) if known else ""
         cmd = self.router.table.get(norm) if known else None
         combo = parse_combo(raw) if known else None
+        app_entry = (
+            parse_app_command(norm, self.router.app_catalog)
+            if known and cmd is None and combo is None else None
+        )
         if paused_rec:                                      # paused: only resume / stop are honoured
             if cmd is not None and cmd.builtin in ("resume_listener", "stop_all") and conf >= self.min_conf:
                 self._emit(Resolved(cmd.phrase, cmd, "exact"), raw)
@@ -965,7 +1002,7 @@ class VoiceEngine(threading.Thread):
                 print("[voice] transcribing dictation; ignoring speech", flush=True)
             return
         text = ""
-        if self.verbose or (cmd is None and combo is None) or conf < self.min_conf:
+        if self.verbose or (cmd is None and combo is None and app_entry is None) or conf < self.min_conf:
             text = self._transcribe(audio)
             print(f'[voice] transcript: {text!r}' if text else
                   "[voice] transcript: <no words recognized>", flush=True)
@@ -977,6 +1014,10 @@ class VoiceEngine(threading.Thread):
             return
         if combo is not None and conf >= self.min_conf:
             self._emit(self.router.route(raw), raw)
+            return
+        if app_entry is not None and conf >= self.min_conf:
+            label = f"open {app_entry.name.lower()}"
+            self._emit(Resolved(label, Command(label, {"app": app_entry}, [], False), "app"), raw)
             return
         r = self.router.route(text) if text else None
         if r is not None and r.command.builtin in ("resume_listener",):
@@ -1009,8 +1050,9 @@ class VoiceSystem:
             embedder = make_embedder(args.embed_backend, args.embed_model)
         except Exception as e:  # noqa: BLE001
             print(f"[voice] embedding model unavailable: {e}")
+        self.app_catalog = AppCatalog()
         self.router = Router(table, embedder, args.embed_threshold, args.embed_margin,
-                             verbose=args.voice_verbose)
+                             verbose=args.voice_verbose, app_catalog=self.app_catalog)
         self.events: queue.Queue = queue.Queue()
         self._cli_min_conf = args.voice_confidence
         min_conf = self._cli_min_conf if self._cli_min_conf is not None \
@@ -1021,7 +1063,8 @@ class VoiceSystem:
             key_delay_ms = 0.0
         self.engine = VoiceEngine(self.router, self.events, args.mic, min_conf,
                                   args.vosk_model, args.voice_verbose, args.whisper_model, args.dictation_gap)
-        self.act = Actuator(mouse.pg, dry=args.dry_run, key_delay_ms=key_delay_ms)
+        self.act = Actuator(mouse.pg, dry=args.dry_run, key_delay_ms=key_delay_ms,
+                            app_catalog=self.app_catalog)
         self.hand: Optional[HandGate] = None
         if not args.no_hand_mute:
             try:
@@ -1041,6 +1084,7 @@ class VoiceSystem:
 
     def start(self):
         self.engine.start()
+        self.app_catalog.start_background_refresh(on_updated=self.engine.reload)
 
     def stop(self):
         self.engine.stop()

@@ -7,7 +7,7 @@ pilot.py - hands-free cursor control with frame-counted wink clicking
 * LEFT wink = primary click (RIGHT wink = right click, optional)
 * Hold the primary wink: single clicks at frames 7, 14, and 21, then reopen to reset.
 * --right flag swaps roles: your RIGHT eye becomes primary click, left eye = right click
-* Secondary wink: short deliberate hold (~0.18-0.55 s) = right click; sustained hold (~0.55 s+) = left-button drag until eye opens.
+* Secondary wink: short deliberate hold (~0.18-0.50 s) = right click; sustained hold (~0.50 s+) = left-button drag until eye opens.
 * VOICE (local, pilot_voice.py + commands.json): say a command and it runs. Face an open PALM with
   fingers spread toward the camera to mute voice input. Say "control c" etc. for Ctrl+letter.
   "pause listener" = silence voice only, "stop pilot" = close the desktop session.
@@ -523,7 +523,7 @@ class CursorEngine:
 class WinkDetector:
     """Primary wink clicks at frames 7/14/21; secondary wink short hold right-clicks, long hold drags."""
 
-    def __init__(self, prof, long_hold=0.18, drag_hold=0.55, min_frames=2,
+    def __init__(self, prof, long_hold=0.18, drag_hold=0.50, min_frames=2,
                  freeze_thr=0.30, settle=0.10, pause_hold=1.2,
                  right_click_enabled=True, eye_drag_enabled=True, drag_open_frames=3):
         self.p = prof
@@ -649,26 +649,6 @@ class WinkDetector:
 
     def frozen(self, t) -> bool:
         return (t - self.last_closed) < self.settle
-
-
-class MouthDrag:
-    """Optional: hold mouth open ~0.3 s to toggle mouse-button-down (drag lock)."""
-
-    def __init__(self, on=0.6, off=0.25, hold=0.30):
-        self.on, self.off, self.hold = on, off, hold
-        self.since: Optional[float] = None
-        self.armed = True
-
-    def update(self, t, jaw) -> bool:
-        if jaw >= self.on:
-            if self.since is None:
-                self.since = t
-            if self.armed and t - self.since >= self.hold:
-                self.armed = False
-                return True
-        elif jaw <= self.off:
-            self.since, self.armed = None, True
-        return False
 
 
 def analyse_wink(rest, left, right) -> dict:
@@ -1077,7 +1057,7 @@ def parse_args(argv=None):
     p.add_argument("--deadzone", type=float, default=0.12, help="joystick: neutral zone (0..0.9)")
     p.add_argument("--long-hold", type=float, default=0.18,
                    help="seconds the secondary eye must stay closed for a single right click")
-    p.add_argument("--drag-hold", type=float, default=0.55,
+    p.add_argument("--drag-hold", type=float, default=0.50,
                    help="seconds the secondary eye must stay closed to start dragging")
     p.add_argument("--right", action="store_true",
                    help="swap eyes: RIGHT-eye wink = left click, LEFT-eye wink = right click")
@@ -1086,7 +1066,6 @@ def parse_args(argv=None):
     p.add_argument("--no-right-click", action="store_true", help="disable right-wink = right click")
     p.add_argument("--no-eye-drag", action="store_true",
                    help="disable holding the secondary eye to drag")
-    p.add_argument("--mouth-drag", action="store_true", help="open mouth ~0.3 s to toggle drag-lock")
     p.add_argument("--recalibrate", action="store_true")
     p.add_argument("--no-preview", action="store_true")
     p.add_argument("--dry-run", action="store_true", help="track and show everything but never touch the mouse")
@@ -1140,18 +1119,15 @@ def run(args, *, on_calibrated=None):
     hotkeys = None
     preview = None
     dragging = False
-    drag_source: Optional[str] = None
     voice = None
 
     def release_drag(t=None):
-        nonlocal dragging, drag_source
+        nonlocal dragging
         if dragging:
             mouse.up()
             dragging = False
-            if drag_source == "eye":
-                wink.cancel_drag()
-                engine.end_drag(time.perf_counter() if t is None else t)
-            drag_source = None
+            wink.cancel_drag()
+            engine.end_drag(time.perf_counter() if t is None else t)
 
     try:
         tracker = FaceTracker(model)
@@ -1174,7 +1150,6 @@ def run(args, *, on_calibrated=None):
         engine.bubble[:] = (mouse.x, mouse.y)
         preview = None if args.no_preview else Preview(screen=(W, H))
         wink = make_wink(profile, args)
-        mouth = MouthDrag() if args.mouth_drag else None
         if not args.no_voice and VoiceSystem is not None:
             voice = VoiceSystem(args, mouse, Path(__file__).resolve().parent)
             voice.start()
@@ -1336,18 +1311,18 @@ def run(args, *, on_calibrated=None):
                             mouse.move(dx, dy)
                             last_sent = (dx, dy)
                             mouse.down("left")
-                            dragging, drag_source = True, "eye"
+                            dragging = True
                             engine.begin_drag(now, obs.features())
                             beep(high=True)
                             flash_text, flash_until = "DRAG ON", now + 0.6
                             drag_started = True
-                        elif side == "drag_end" and dragging and drag_source == "eye":
+                        elif side == "drag_end" and dragging:
                             engine.rewind(now - 0.08)
                             dx, dy = int(round(engine.pos[0])), int(round(engine.pos[1]))
                             mouse.move(dx, dy)
                             last_sent = (dx, dy)
                             mouse.up("left")
-                            dragging, drag_source = False, None
+                            dragging = False
                             engine.end_drag(now)
                             beep(high=False)
                             flash_text, flash_until = "DRAG OFF", now + 0.6
@@ -1377,16 +1352,6 @@ def run(args, *, on_calibrated=None):
                             if args.right:
                                 click_name = "RIGHT EYE CLICK" if side == "left" else "LEFT EYE CLICK"
                             flash_text, flash_until = click_name, now + 0.6
-
-                    if mouth is not None and mouth.update(now, obs.jaw):
-                        if not dragging:
-                            mouse.down()
-                            dragging, drag_source = True, "mouth"
-                            flash_text, flash_until = "DRAG ON", now + 0.6
-                        elif drag_source == "mouth":
-                            mouse.up()
-                            dragging, drag_source = False, None
-                            flash_text, flash_until = "DRAG OFF", now + 0.6
                 was_frozen = frozen
 
             # ---------------- preview ---------------------------------------------

@@ -277,13 +277,15 @@ class MiscTrackingTests(unittest.TestCase):
         args = parse_args([])
         self.assertEqual(args.whisper_model, "distil-medium.en")
         self.assertEqual(args.dictation_gap, 1.0)
-        self.assertEqual(args.drag_hold, 0.55)
+        self.assertEqual(args.drag_hold, 0.50)
         self.assertFalse(args.no_eye_drag)
+        self.assertFalse(hasattr(args, "mouth_drag"))
+        self.assertFalse(hasattr(pilot, "MouthDrag"))
 
 
 class EyeDragTests(unittest.TestCase):
     def _make_detector(self, **kwargs):
-        return WinkDetector(copy.deepcopy(DEFAULT_WINK), long_hold=0.18, drag_hold=0.55,
+        return WinkDetector(copy.deepcopy(DEFAULT_WINK), long_hold=0.18, drag_hold=0.50,
                               min_frames=2, **kwargs)
 
     def test_secondary_short_hold_right_clicks_on_clean_release(self):
