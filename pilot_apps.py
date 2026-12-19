@@ -197,7 +197,11 @@ class AppCatalog:
         for root in dirs:
             if not Path(root).is_dir():
                 continue
-            for path in Path(root).rglob("*"):
+            try:
+                entries = list(Path(root).rglob("*"))
+            except OSError:
+                continue
+            for path in entries:
                 if path.suffix.lower() not in (".lnk", ".appref-ms"):
                     continue
                 if _is_junk_app_name(path.stem):
@@ -232,9 +236,11 @@ class AppCatalog:
             try:
                 res = subprocess.run(
                     [exe, "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
-                     "-Command", "Get-StartApps | ConvertTo-Json -Compress"],
+                     "-Command", "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; Get-StartApps | ConvertTo-Json -Compress"],
                     capture_output=True,
                     text=True,
+                    encoding="utf-8",
+                    errors="replace",
                     creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     timeout=25,
                 )
