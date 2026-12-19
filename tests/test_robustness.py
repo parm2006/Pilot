@@ -399,7 +399,7 @@ class InstallerAndCIContractTests(unittest.TestCase):
         self.assertIn("--sync-wake", iss)
 
         wf = (_ROOT / ".github" / "workflows" / "windows-release.yml").read_text(encoding="utf-8")
-        self.assertIn("unittest discover -s old -p 'test_*.py'", wf)
+        self.assertIn("unittest discover -s tests -p 'test_*.py'", wf)
         self.assertIn("py_compile", wf)
         self.assertIn("pilot_snap.py", wf)
 

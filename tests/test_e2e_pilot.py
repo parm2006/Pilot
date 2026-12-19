@@ -22,7 +22,7 @@ _spec.loader.exec_module(pilot)
 from pilot_apps import AppCatalog
 from pilot_dictation import FRAME_BYTES, LocalWhisper, SpeechBuffer
 from pilot_voice import Router, VoiceSystem, load_commands
-from old.test_hand_gate import open_hand, detection
+from tests.test_hand_gate import open_hand, detection
 
 
 def _make_profile(W=1920, H=1080):
