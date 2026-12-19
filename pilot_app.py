@@ -80,7 +80,7 @@ def main():
     t0 = time.perf_counter()
     _enable_dpi_awareness()
     argv = sys.argv[1:]
-    silent = argv in (["--disable-wake"], ["--stop-wake"], ["--sync-wake"])
+    silent = argv in (["--disable-wake"], ["--stop-wake"], ["--sync-wake"], ["--wake-settings"])
     try:
         with session_log(f"pilot_app argv={argv}"):
             try:

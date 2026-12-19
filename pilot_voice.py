@@ -1591,32 +1591,8 @@ class VoiceEngine(threading.Thread):
         except Exception:  # noqa: BLE001
             pass
 
-    def _run_sherpa(self, sd, sherpa_onnx):
-        """Fast unified ARM64/x64 loop: Silero VAD (exact pre-roll) + Moonshine-base-en-int8."""
-        t_voice0 = time.perf_counter()
-        try:
-            vad_path = ensure_silero_vad()
-            print("[voice] loading native Moonshine base INT8 + Silero VAD ...", flush=True)
-            asr = LocalMoonshine(num_threads=4)
-            with self._dictation_lock:
-                self.whisper = asr
-                self._whisper_loading = False
-                self._whisper_error = None
-                self._fast_asr = True
-            vad_cfg = sherpa_onnx.VadModelConfig()
-            vad_cfg.silero_vad.model = str(vad_path)
-            vad_cfg.silero_vad.threshold = 0.35
-            vad_cfg.silero_vad.min_speech_duration = 0.12
-            vad_cfg.silero_vad.min_silence_duration = 0.40
-            vad_cfg.sample_rate = SAMPLE_RATE
-            vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=30)
-            print(f"[startup] Moonshine+VAD ready in {(time.perf_counter() - t_voice0) * 1000:.0f}ms (4 CPU threads)", flush=True)
-        except Exception as e:  # noqa: BLE001
-            self.error = str(e)
-            self.status = "OFF"
-            print(f"[voice] could not initialize Moonshine speech engine: {e}", flush=True)
-            return
-
+    def _mic_loop(self, sd, *, on_open, on_audio, on_before_stream=None):
+        """Shared RawInputStream open, idle dictation polling, stall detection, and backoff reconnect loop."""
         mic_backoff = 0.5
         announced_listen = False
         while not self._halt.is_set():
@@ -1652,28 +1628,14 @@ class VoiceEngine(threading.Thread):
                 self._refresh_audio_backend(sd)
                 continue
 
+            if on_before_stream is not None:
+                on_before_stream()
             reconnecting = False
-            pending_f32 = np.zeros(0, dtype=np.float32)
-            # Sample-indexed ring buffer so pre-roll NEVER overlaps vad.front.samples.
-            pre_n = int(0.16 * SAMPLE_RATE)
-            max_ring = 20 * SAMPLE_RATE
-            ring = np.zeros(0, dtype=np.float32)
-            ring_start = 0
-            was_dictating = False
-
-            def _reset_vad():
-                nonlocal pending_f32, ring, ring_start
-                vad.reset()
-                pending_f32 = np.zeros(0, dtype=np.float32)
-                ring = np.zeros(0, dtype=np.float32)
-                ring_start = 0
-
             try:
                 with stream:
                     self.error = None
                     if not announced_listen:
-                        print(f"[voice] listening ({len(self.router.table)} phrases, Moonshine base INT8). "
-                              f"Say 'pause listener' / 'stop pilot'.")
+                        on_open()
                         announced_listen = True
                     while not self._halt.is_set():
                         try:
@@ -1692,96 +1654,7 @@ class VoiceEngine(threading.Thread):
                         if got_audio[0]:
                             mic_backoff = 0.5
                         try:
-                            muted = self.muted
-                            if muted != self._was_muted:
-                                self._was_muted = muted
-                                if muted:
-                                    self.cancel_dictation()
-                                _reset_vad()
-                                was_dictating = False
-                                print(f"[voice] {'MUTED (open palm)' if muted else 'palm gesture ended; listening resumed'}",
-                                      flush=True)
-                            if muted:
-                                self.status = "MUTED (open palm)"
-                                continue
-                            paused = self.paused
-                            if paused != self._was_paused:
-                                self._was_paused = paused
-                                if paused:
-                                    self.cancel_dictation()
-                                _reset_vad()
-                                was_dictating = False
-                            with self._dictation_lock:
-                                dictating = self._dictation_buffer is not None
-                            if was_dictating and not dictating:
-                                _reset_vad()
-                            was_dictating = dictating
-                            if dictating:
-                                self.status = "DICTATING"
-                                self._record_dictation(data)
-                                continue
-                            self._poll_dictation()
-                            with self._dictation_lock:
-                                busy = self._dictation_future is not None or self._live_pending > 0
-                            self.status = "PAUSED" if paused else "TRANSCRIBING" if busy else "LISTENING"
-                            samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
-                            pending_f32 = np.concatenate((pending_f32, samples))
-                            while pending_f32.size >= 512:
-                                chunk = pending_f32[:512]
-                                pending_f32 = pending_f32[512:]
-                                ring = np.concatenate((ring, chunk))
-                                if ring.size > max_ring:
-                                    drop = ring.size - max_ring
-                                    ring = ring[drop:]
-                                    ring_start += drop
-                                vad.accept_waveform(chunk)
-                            while not vad.empty():
-                                seg = np.asarray(vad.front.samples, dtype=np.float32)
-                                seg_start = int(vad.front.start)
-                                vad.pop()
-                                if seg.size < 1920:  # < 0.12 s
-                                    continue
-                                lead_end = seg_start - ring_start
-                                lead_beg = max(0, lead_end - pre_n)
-                                if 0 <= lead_beg < lead_end <= ring.size:
-                                    seg = np.concatenate((ring[lead_beg:lead_end], seg))
-                                pcm = (np.clip(seg, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
-                                text = asr.transcribe(pcm)
-                                if not text:
-                                    continue
-                                norm = norm_text(text)
-                                print(f"[voice] heard: {text!r}", flush=True)
-                                if paused:
-                                    cmd = self.router.table.get(norm)
-                                    if cmd is not None and cmd.builtin in ("resume_listener", "stop_all"):
-                                        self._emit(Resolved(cmd.phrase, cmd, "exact"), text)
-                                    continue
-                                if busy:
-                                    cmd = self.router.table.get(norm)
-                                    if cmd is not None and cmd.builtin == "stop_all" and len(norm.split()) >= 2:
-                                        self.cancel_dictation()
-                                        self._emit(Resolved(cmd.phrase, cmd, "exact"), text)
-                                    continue
-                                trigger = self._inline_dictation_prefix(text)
-                                if trigger is not None:
-                                    body = self._strip_trigger_prefix(text, trigger)
-                                    cleaned, stopped = strip_stop_phrase(body)
-                                    cleaned = clean_dictation_text(cleaned)
-                                    if stopped:
-                                        if cleaned:
-                                            with self._dictation_lock:
-                                                self._dictation_generation += 1
-                                                target = self._capture_dictation_target()
-                                                gen = self._dictation_generation
-                                            self.out.put(("dictation", (cleaned, target, gen)))
-                                    else:
-                                        self.begin_dictation(initial_text=cleaned)
-                                        was_dictating = True
-                                    continue
-                                r = self.router.route(text)
-                                if r is not None and r.command.builtin == "resume_listener":
-                                    r = None
-                                self._emit(r, text)
+                            on_audio(data)
                         except Exception as e:  # noqa: BLE001
                             print(f"[voice] error: {e}")
             except Exception as e:  # noqa: BLE001
@@ -1799,6 +1672,151 @@ class VoiceEngine(threading.Thread):
                 mic_backoff = min(mic_backoff * 2.0, 5.0)
                 self._refresh_audio_backend(sd)
         self.status = "OFF"
+
+    def _run_sherpa(self, sd, sherpa_onnx):
+        """Fast unified ARM64/x64 loop: Silero VAD (exact pre-roll) + Moonshine-base-en-int8."""
+        t_voice0 = time.perf_counter()
+        try:
+            vad_path = ensure_silero_vad()
+            print("[voice] loading native Moonshine base INT8 + Silero VAD ...", flush=True)
+            asr = LocalMoonshine(num_threads=4)
+            with self._dictation_lock:
+                self.whisper = asr
+                self._whisper_loading = False
+                self._whisper_error = None
+                self._fast_asr = True
+            vad_cfg = sherpa_onnx.VadModelConfig()
+            vad_cfg.silero_vad.model = str(vad_path)
+            vad_cfg.silero_vad.threshold = 0.35
+            vad_cfg.silero_vad.min_speech_duration = 0.12
+            vad_cfg.silero_vad.min_silence_duration = 0.40
+            vad_cfg.sample_rate = SAMPLE_RATE
+            vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=30)
+            print(f"[startup] Moonshine+VAD ready in {(time.perf_counter() - t_voice0) * 1000:.0f}ms (4 CPU threads)", flush=True)
+        except Exception as e:  # noqa: BLE001
+            self.error = str(e)
+            self.status = "OFF"
+            print(f"[voice] could not initialize Moonshine speech engine: {e}", flush=True)
+            return
+
+        pending_f32 = np.zeros(0, dtype=np.float32)
+        # Sample-indexed ring buffer so pre-roll NEVER overlaps vad.front.samples.
+        pre_n = int(0.16 * SAMPLE_RATE)
+        max_ring = 20 * SAMPLE_RATE
+        ring = np.zeros(0, dtype=np.float32)
+        ring_start = 0
+        was_dictating = False
+
+        def _reset_vad():
+            nonlocal pending_f32, ring, ring_start
+            vad.reset()
+            pending_f32 = np.zeros(0, dtype=np.float32)
+            ring = np.zeros(0, dtype=np.float32)
+            ring_start = 0
+
+        def _on_before_stream():
+            nonlocal was_dictating
+            _reset_vad()
+            was_dictating = False
+
+        def _on_open():
+            print(f"[voice] listening ({len(self.router.table)} phrases, Moonshine base INT8). "
+                  f"Say 'pause listener' / 'stop pilot'.")
+
+        def _on_audio(data: bytes):
+            nonlocal pending_f32, ring, ring_start, was_dictating
+            muted = self.muted
+            if muted != self._was_muted:
+                self._was_muted = muted
+                if muted:
+                    self.cancel_dictation()
+                _reset_vad()
+                was_dictating = False
+                print(f"[voice] {'MUTED (open palm)' if muted else 'palm gesture ended; listening resumed'}",
+                      flush=True)
+            if muted:
+                self.status = "MUTED (open palm)"
+                return
+            paused = self.paused
+            if paused != self._was_paused:
+                self._was_paused = paused
+                if paused:
+                    self.cancel_dictation()
+                _reset_vad()
+                was_dictating = False
+            with self._dictation_lock:
+                dictating = self._dictation_buffer is not None
+            if was_dictating and not dictating:
+                _reset_vad()
+            was_dictating = dictating
+            if dictating:
+                self.status = "DICTATING"
+                self._record_dictation(data)
+                return
+            self._poll_dictation()
+            with self._dictation_lock:
+                busy = self._dictation_future is not None or self._live_pending > 0
+            self.status = "PAUSED" if paused else "TRANSCRIBING" if busy else "LISTENING"
+            samples = np.frombuffer(data, dtype="<i2").astype(np.float32) / 32768.0
+            pending_f32 = np.concatenate((pending_f32, samples))
+            while pending_f32.size >= 512:
+                chunk = pending_f32[:512]
+                pending_f32 = pending_f32[512:]
+                ring = np.concatenate((ring, chunk))
+                if ring.size > max_ring:
+                    drop = ring.size - max_ring
+                    ring = ring[drop:]
+                    ring_start += drop
+                vad.accept_waveform(chunk)
+            while not vad.empty():
+                seg = np.asarray(vad.front.samples, dtype=np.float32)
+                seg_start = int(vad.front.start)
+                vad.pop()
+                if seg.size < 1920:  # < 0.12 s
+                    continue
+                lead_end = seg_start - ring_start
+                lead_beg = max(0, lead_end - pre_n)
+                if 0 <= lead_beg < lead_end <= ring.size:
+                    seg = np.concatenate((ring[lead_beg:lead_end], seg))
+                pcm = (np.clip(seg, -1.0, 1.0) * 32767.0).astype("<i2").tobytes()
+                text = asr.transcribe(pcm)
+                if not text:
+                    continue
+                norm = norm_text(text)
+                print(f"[voice] heard: {text!r}", flush=True)
+                if paused:
+                    cmd = self.router.table.get(norm)
+                    if cmd is not None and cmd.builtin in ("resume_listener", "stop_all"):
+                        self._emit(Resolved(cmd.phrase, cmd, "exact"), text)
+                    continue
+                if busy:
+                    cmd = self.router.table.get(norm)
+                    if cmd is not None and cmd.builtin == "stop_all" and len(norm.split()) >= 2:
+                        self.cancel_dictation()
+                        self._emit(Resolved(cmd.phrase, cmd, "exact"), text)
+                    continue
+                trigger = self._inline_dictation_prefix(text)
+                if trigger is not None:
+                    body = self._strip_trigger_prefix(text, trigger)
+                    cleaned, stopped = strip_stop_phrase(body)
+                    cleaned = clean_dictation_text(cleaned)
+                    if stopped:
+                        if cleaned:
+                            with self._dictation_lock:
+                                self._dictation_generation += 1
+                                target = self._capture_dictation_target()
+                                gen = self._dictation_generation
+                            self.out.put(("dictation", (cleaned, target, gen)))
+                    else:
+                        self.begin_dictation(initial_text=cleaned)
+                        was_dictating = True
+                    continue
+                r = self.router.route(text)
+                if r is not None and r.command.builtin == "resume_listener":
+                    r = None
+                self._emit(r, text)
+
+        self._mic_loop(sd, on_open=_on_open, on_audio=_on_audio, on_before_stream=_on_before_stream)
 
     def run(self):
         try:
@@ -1842,84 +1860,12 @@ class VoiceEngine(threading.Thread):
         if should_load_whisper:
             threading.Thread(target=self._load_whisper, daemon=True, name="whisper-load").start()
 
-        mic_backoff = 0.5
-        announced_listen = False
-        while not self._halt.is_set():
-            q: queue.Queue = queue.Queue(maxsize=200)
-            last_audio = [time.monotonic()]
-            got_audio = [False]
-
-            def callback(indata, frames, t, status):  # noqa: ARG001
-                last_audio[0] = time.monotonic()
-                got_audio[0] = True
-                try:
-                    q.put_nowait(bytes(indata))
-                except queue.Full:
-                    pass
-
-            try:
-                stream = sd.RawInputStream(samplerate=SAMPLE_RATE, blocksize=BLOCK, device=self.mic,
-                                           dtype="int16", channels=1, callback=callback)
-                try:
-                    device = sd.query_devices(stream.device, "input")
-                    dev_name = device["name"]
-                except Exception:  # noqa: BLE001
-                    dev_name = "default"
-                print(f"[voice] microphone: {dev_name} ({SAMPLE_RATE} Hz)", flush=True)
-            except Exception as e:  # noqa: BLE001
-                self.error = str(e)
-                self.status = "RECONNECTING MIC"
-                print(f"[voice] microphone unavailable ({e}); retrying in {mic_backoff:.1f}s ...", flush=True)
-                self._poll_dictation()
-                if self._halt.wait(mic_backoff):
-                    break
-                mic_backoff = min(mic_backoff * 2.0, 5.0)
-                self._refresh_audio_backend(sd)
-                continue
-
-            reconnecting = False
-            try:
-                with stream:
-                    self.error = None
-                    if not announced_listen:
-                        print(f"[voice] listening ({len(self.router.table)} phrases). "
-                              f"Say 'pause listener' / 'stop listener'.")
-                        announced_listen = True
-                    while not self._halt.is_set():
-                        try:
-                            data = q.get(timeout=0.2)
-                        except queue.Empty:
-                            try:
-                                self._poll_dictation()
-                            except Exception as e:  # noqa: BLE001
-                                print(f"[voice] error: {e}")
-                            active = bool(getattr(stream, "active", True))
-                            if not active or (time.monotonic() - last_audio[0]) > self._mic_stall_s:
-                                print("[voice] microphone stream lost; reconnecting ...", flush=True)
-                                reconnecting = True
-                                break
-                            continue
-                        if got_audio[0]:
-                            mic_backoff = 0.5
-                        try:
-                            self._step(data)
-                        except Exception as e:  # noqa: BLE001
-                            print(f"[voice] error: {e}")
-            except Exception as e:  # noqa: BLE001
-                self.error = str(e)
-                print(f"[voice] microphone error: {e}", flush=True)
-                reconnecting = True
-
-            if self._halt.is_set():
-                break
-            if reconnecting:
-                self.cancel_dictation()
-                self.status = "RECONNECTING MIC"
-                if self._halt.wait(mic_backoff):
-                    break
-                mic_backoff = min(mic_backoff * 2.0, 5.0)
-                self._refresh_audio_backend(sd)
-        self.status = "OFF"
+        self._mic_loop(
+            sd,
+            on_open=lambda: print(f"[voice] listening ({len(self.router.table)} phrases). "
+                                  f"Say 'pause listener' / 'stop listener'."),
+            on_audio=self._step,
+        )
 
     def _step(self, data: bytes):
         with self._dictation_lock:

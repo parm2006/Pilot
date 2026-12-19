@@ -6,7 +6,6 @@ from ctypes import wintypes
 from dataclasses import dataclass
 import math
 import queue
-import re
 import sys
 import threading
 import time
@@ -52,8 +51,7 @@ class UIAElement:
         return ((l + r) // 2, (t + b) // 2)
 
 
-def _norm_label(text: str) -> str:
-    return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9]+", " ", str(text).lower())).strip()
+from pilot_apps import norm_app_text as _norm_label
 
 
 def match_element_by_name(elements: list[UIAElement], query: str) -> Optional[UIAElement]:
