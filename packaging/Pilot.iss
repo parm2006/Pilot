@@ -17,6 +17,7 @@ WizardStyle=modern
 OutputDir=..\dist\windows-release
 OutputBaseFilename=PilotSetup
 UninstallDisplayIcon={app}\Pilot.exe
+SetupIconFile=pilot.ico
 Compression=lzma2/fast
 SolidCompression=yes
 CloseApplications=yes
@@ -27,10 +28,9 @@ Source: "..\dist\Pilot\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
 
 [Icons]
 Name: "{userprograms}\Pilot"; Filename: "{app}\Pilot.exe"; WorkingDir: "{app}"
-Name: "{userprograms}\Pilot Wake Listener Settings"; Filename: "{app}\Pilot.exe"; Parameters: "--wake-settings"; WorkingDir: "{app}"
 
 [Run]
-Filename: "{app}\Pilot.exe"; Parameters: "--sync-wake"; WorkingDir: "{app}"; Flags: runhidden nowait
+Filename: "{app}\Pilot.exe"; Parameters: "--sync-wake"; WorkingDir: "{app}"; Flags: runhidden
 Filename: "{app}\Pilot.exe"; Description: "Open Pilot"; WorkingDir: "{app}"; Flags: postinstall nowait skipifsilent
 
 [UninstallRun]

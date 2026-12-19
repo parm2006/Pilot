@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
 
@@ -79,6 +80,20 @@ class PilotPathsTests(unittest.TestCase):
                 pilot_paths.migrate_settings()
 
             self.assertFalse((app_dir / "setup.json").exists())
+
+    def test_session_log_writes_timestamped_lines_and_caps_size(self):
+        with TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "pilot.log"
+            log_path.write_text("old-line\n" * 60000, encoding="utf-8")
+            self.assertGreater(log_path.stat().st_size, pilot_paths._MAX_LOG_BYTES)
+            with patch.object(pilot_paths, "LOG_PATH", log_path), \
+                    pilot_paths.session_log("unit-test", log_path=log_path):
+                print("hello pilot log")
+            contents = log_path.read_text(encoding="utf-8")
+            self.assertIn("=== Pilot session started (unit-test) ===", contents)
+            self.assertIn("hello pilot log", contents)
+            self.assertIn("=== Pilot session ended ===", contents)
+            self.assertLess(log_path.stat().st_size, pilot_paths._MAX_LOG_BYTES)
 
 
 class PilotStartupTests(unittest.TestCase):
@@ -165,6 +180,7 @@ class PilotStartupTests(unittest.TestCase):
         ok = subprocess.CompletedProcess(args=fake_cmd, returncode=0, stdout="en-US\n", stderr="")
         with self._patch_registry(), \
              patch.object(pilot_startup, "wake_command", return_value=fake_cmd), \
+             patch.object(pilot_startup, "wake_running", return_value=False), \
              patch.object(pilot_startup.subprocess, "run", return_value=ok), \
              patch.object(pilot_startup, "_signal_wake_stop", return_value=False), \
              patch.object(pilot_startup.subprocess, "Popen", side_effect=OSError("spawn failed")):
@@ -186,6 +202,7 @@ class PilotStartupTests(unittest.TestCase):
         lock_calls = []
         with self._patch_registry(), \
              patch.object(pilot_startup, "wake_command", return_value=fake_cmd), \
+             patch.object(pilot_startup, "wake_running", return_value=True), \
              patch.object(pilot_startup.subprocess, "run", return_value=ok), \
              patch.object(pilot_startup, "_signal_wake_stop", return_value=True) as stop_mock, \
              patch.object(pilot_startup, "session_lock", side_effect=fake_lock), \
@@ -194,14 +211,60 @@ class PilotStartupTests(unittest.TestCase):
                 pilot_startup.configure_wake(True)
 
         stop_mock.assert_called_once()
-        self.assertEqual(lock_calls, [(pilot_startup.WAKE_LOCK, 2000)])
+        self.assertEqual(lock_calls, [(pilot_startup.WAKE_LOCK, 4000)])
         self.assertEqual(self.reg_store[pilot_startup.RUN_VALUE], old_cmd)
+
+    def test_configure_wake_spawns_detached_process_group(self):
+        fake_cmd = ["powershell.exe", "-File", r"C:\Pilot\pilot_listener.ps1"]
+        ok = subprocess.CompletedProcess(args=fake_cmd, returncode=0, stdout="en-US\n", stderr="")
+        with self._patch_registry(), \
+             patch.object(pilot_startup, "wake_command", return_value=fake_cmd), \
+             patch.object(pilot_startup, "wake_running", return_value=False), \
+             patch.object(pilot_startup.subprocess, "run", return_value=ok), \
+             patch.object(pilot_startup, "_signal_wake_stop", return_value=False), \
+             patch.object(pilot_startup.subprocess, "Popen") as popen_mock:
+            pilot_startup.configure_wake(True)
+
+        expected_flags = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        popen_mock.assert_called_once()
+        self.assertEqual(popen_mock.call_args.args[0], [*fake_cmd, "-Registered"])
+        self.assertEqual(popen_mock.call_args.kwargs["creationflags"], expected_flags)
+        self.assertTrue(popen_mock.call_args.kwargs["close_fds"])
+
+    def test_configure_wake_skips_restart_when_already_registered_and_running(self):
+        fake_cmd = ["powershell.exe", "-File", r"C:\Pilot\pilot_listener.ps1"]
+        self.reg_store[pilot_startup.RUN_VALUE] = subprocess.list2cmdline([*fake_cmd, "-Registered"])
+        ok = subprocess.CompletedProcess(args=fake_cmd, returncode=0, stdout="en-US\n", stderr="")
+        with self._patch_registry(), \
+             patch.object(pilot_startup, "wake_command", return_value=fake_cmd), \
+             patch.object(pilot_startup, "wake_running", return_value=True), \
+             patch.object(pilot_startup.subprocess, "run", return_value=ok), \
+             patch.object(pilot_startup, "_signal_wake_stop") as stop_mock, \
+             patch.object(pilot_startup.subprocess, "Popen") as popen_mock:
+            pilot_startup.configure_wake(True)
+
+        stop_mock.assert_not_called()
+        popen_mock.assert_not_called()
+
+    def test_configure_wake_starts_listener_when_registered_but_not_running(self):
+        fake_cmd = ["powershell.exe", "-File", r"C:\Pilot\pilot_listener.ps1"]
+        self.reg_store[pilot_startup.RUN_VALUE] = subprocess.list2cmdline([*fake_cmd, "-Registered"])
+        ok = subprocess.CompletedProcess(args=fake_cmd, returncode=0, stdout="en-US\n", stderr="")
+        with self._patch_registry(), \
+             patch.object(pilot_startup, "wake_command", return_value=fake_cmd), \
+             patch.object(pilot_startup, "wake_running", return_value=False), \
+             patch.object(pilot_startup.subprocess, "run", return_value=ok), \
+             patch.object(pilot_startup, "_signal_wake_stop", return_value=False), \
+             patch.object(pilot_startup.subprocess, "Popen") as popen_mock:
+            pilot_startup.configure_wake(True)
+
+        popen_mock.assert_called_once()
 
 
 class PilotSetupTests(unittest.TestCase):
     def test_preferences_defaults_and_flags(self):
         prefs = pilot_setup.Preferences()
-        self.assertFalse(prefs.startup_listener)
+        self.assertTrue(prefs.startup_listener)
         self.assertEqual(prefs.launch_flags(), ["--input", "head"])
 
         custom = pilot_setup.Preferences(
@@ -224,15 +287,31 @@ class PilotSetupTests(unittest.TestCase):
             pilot_setup.Preferences(startup_listener="yes")
 
     def test_format_summary_includes_wake_status(self):
-        summary_off = pilot_setup.format_summary(pilot_setup.Preferences(startup_listener=False))
         summary_on = pilot_setup.format_summary(pilot_setup.Preferences(startup_listener=True, voice=False))
-        self.assertIn("Wake off", summary_off)
-        self.assertIn("Voice on", summary_off)
-        self.assertIn("Wake on", summary_on)
+        self.assertIn("Wake always on", summary_on)
         self.assertIn("Voice off", summary_on)
+
+    def test_pilot_svg_and_ico_assets_exist_and_resolve(self):
+        root = Path(__file__).resolve().parent.parent
+        svg_text = (root / "assets" / "pilot-icon.svg").read_text(encoding="utf-8")
+        self.assertIn("<svg", svg_text)
+        self.assertIn("<linearGradient", svg_text)
+        ico = pilot_setup.icon_path()
+        self.assertIsNotNone(ico)
+        self.assertEqual(ico, root / "packaging" / "pilot.ico")
+        self.assertGreater(ico.stat().st_size, 1024)
 
 
 class PilotAppTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp_log_dir = TemporaryDirectory()
+        self.addCleanup(self._tmp_log_dir.cleanup)
+        tmp_log = Path(self._tmp_log_dir.name) / "pilot.log"
+        orig_session_log = pilot_app.session_log
+        p = patch.object(pilot_app, "session_log", lambda header="": orig_session_log(header, log_path=tmp_log))
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_main_disable_wake_is_silent_on_error(self):
         with patch.object(sys, "argv", ["Pilot.exe", "--disable-wake"]), \
              patch.object(pilot_app, "migrate_settings"), \
@@ -286,9 +365,15 @@ class PilotAppTests(unittest.TestCase):
     def test_refresh_wake_registration_skips_matching_path(self):
         with patch.object(pilot_app, "wake_registered_command", return_value="same_cmd"), \
              patch.object(pilot_app, "wake_startup_command", return_value="same_cmd"), \
+             patch.object(pilot_app, "wake_running", return_value=True), \
              patch.object(pilot_app, "configure_wake") as cfg_mock:
             pilot_app.refresh_wake_registration()
         cfg_mock.assert_not_called()
+
+    def test_sync_wake_listener_always_enables_permanent_listener(self):
+        with patch.object(pilot_app, "configure_wake") as cfg_mock:
+            pilot_app.sync_wake_listener()
+        cfg_mock.assert_called_once_with(True)
 
     def test_refresh_wake_registration_warns_non_fatally_on_error(self):
         fake_root = MagicMock()
@@ -301,6 +386,94 @@ class PilotAppTests(unittest.TestCase):
         fake_root.withdraw.assert_called_once()
         warn_mock.assert_called_once_with("Pilot Wake Listener", "no speech", parent=fake_root)
         fake_root.destroy.assert_called_once()
+
+    def test_launch_desktop_shows_preview_by_default_for_dev_and_allows_no_preview(self):
+        saved = pilot_setup.Preferences()
+        captured_argv = []
+        fake_pilot = MagicMock()
+        fake_pilot.parse_args.side_effect = lambda argv: (captured_argv.append(list(argv)), argv)[1]
+
+        with patch.object(pilot_app, "read_preferences", return_value=saved), \
+             patch.object(pilot_app, "refresh_wake_registration"), \
+             patch("pilot_ring.CursorRing") as ring_cls, \
+             patch.dict(sys.modules, {"pilot": fake_pilot}):
+            pilot_app.launch_desktop()
+            pilot_app.launch_desktop(show_preview=False)
+
+        self.assertNotIn("--no-preview", captured_argv[0])
+        self.assertIn("--no-preview", captured_argv[1])
+        self.assertEqual(ring_cls.return_value.start.call_count, 2)
+        self.assertEqual(ring_cls.return_value.stop.call_count, 2)
+
+    def test_cursor_ring_start_stop_idempotent(self):
+        import pilot_ring
+
+        ring = pilot_ring.CursorRing()
+        ring.start()
+        ring.stop(ok=False)
+        ring.stop(ok=True)
+        self.assertTrue(ring._stopped)
+
+    def test_cursor_ring_geometry_scales_and_centers_around_cursor(self):
+        import pilot_ring
+
+        sz96, r96, _, dx96, dy96 = pilot_ring._ring_geometry(96)
+        sz144, r144, _, dx144, dy144 = pilot_ring._ring_geometry(144)
+        self.assertEqual(sz96, 56)
+        self.assertEqual(sz144, 84)
+        self.assertAlmostEqual(r144 / r96, 1.5, places=2)
+        # Centered around cursor hotspot (offset places ring middle near cursor center).
+        self.assertLess(dx96, -15)
+        self.assertLess(dy96, -15)
+        self.assertLess(dx144, dx96)
+        self.assertLess(dy144, dy96)
+
+    def test_mic_bitmap_alignment_and_cursor_lifecycle(self):
+        import pilot_ring
+
+        for sz in (32, 48, 64):
+            color, mask, stride = pilot_ring._render_mic_bitmap(sz)
+            self.assertEqual(len(color), sz * sz * 4)
+            self.assertEqual(stride, ((sz + 31) // 32) * 4)
+            self.assertEqual(stride % 4, 0)
+            self.assertEqual(len(mask), stride * sz)
+            # Icon must contain both opaque mic pixels and transparent background pixels.
+            self.assertTrue(any(mask[i] != 0xFF for i in range(len(mask))))
+            self.assertEqual(mask[0], 0xFF)
+
+        mc = pilot_ring.MicCursor(enabled=True)
+        fake_user32 = MagicMock()
+        fake_user32.CopyIcon.side_effect = lambda h: h + 1
+        fake_user32.SetSystemCursor.return_value = True
+        fake_user32.SystemParametersInfoW.return_value = True
+        with patch.object(pilot_ring, "_create_mic_hcursor", return_value=100), \
+             patch.object(pilot_ring, "_win_user32", return_value=fake_user32), \
+             patch.object(pilot_ring.atexit, "register"):
+            self.assertTrue(mc.show())
+            # Calling show again while active is a no-op.
+            self.assertTrue(mc.show())
+            self.assertEqual(fake_user32.SetSystemCursor.call_count, len(pilot_ring._SYSTEM_CURSOR_ROLES))
+            self.assertTrue(mc.restore())
+            fake_user32.SystemParametersInfoW.assert_called_once_with(
+                pilot_ring._SPI_SETCURSORS, 0, None, 0
+            )
+            # Restoring again when inactive is a safe no-op.
+            self.assertFalse(mc.restore())
+
+    @unittest.skipUnless(sys.platform.startswith("win"), "Windows ctypes regression test")
+    def test_cursor_ring_does_not_break_pyautogui_position(self):
+        import time
+        import pyautogui
+        import pilot_ring
+
+        ring = pilot_ring.CursorRing()
+        ring.start()
+        try:
+            time.sleep(0.1)
+            pos = pyautogui.position()
+            self.assertEqual(len(pos), 2)
+        finally:
+            ring.stop(ok=False)
 
 
 if __name__ == "__main__":

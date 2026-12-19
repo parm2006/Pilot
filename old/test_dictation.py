@@ -1,3 +1,4 @@
+import importlib.util
 import io
 import queue
 import tempfile
@@ -11,8 +12,9 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 import pilot_dictation
-from pilot_dictation import (DEFAULT_WHISPER_MODEL, FRAME_BYTES, LocalWhisper,
-                             SpeechBuffer, ensure_whisper_model)
+from pilot_dictation import (DEFAULT_WHISPER_MODEL, FRAME_BYTES, LiveAgreementTracker,
+                             LiveDictationBuffer, LocalWhisper, SpeechBuffer,
+                             clean_dictation_text, ensure_whisper_model, strip_stop_phrase)
 from pilot_voice import Router, VoiceEngine, VoiceSystem, compile_command
 
 SPEECH = b"\x01\x00" * (FRAME_BYTES // 2)
@@ -274,13 +276,14 @@ class DictationTests(unittest.TestCase):
 
 
 class WhisperModelTests(unittest.TestCase):
-    def test_default_model_is_distil_medium_en(self):
-        self.assertEqual(DEFAULT_WHISPER_MODEL, "distil-medium.en")
+    def test_default_model_is_base_en(self):
+        self.assertEqual(DEFAULT_WHISPER_MODEL, "base.en")
 
     def test_ensure_whisper_model_returns_existing_local_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(ensure_whisper_model(tmp), str(Path(tmp)))
 
+    @unittest.skipUnless(importlib.util.find_spec("faster_whisper") is not None, "faster-whisper not installed")
     def test_ensure_whisper_model_uses_cache_then_downloads_to_app_dir(self):
         with tempfile.TemporaryDirectory() as tmp:
             app_dir = Path(tmp) / "app"
@@ -338,11 +341,202 @@ class WhisperModelTests(unittest.TestCase):
         args, kwargs = whisper.model.transcribe.call_args
         audio = args[0]
         self.assertAlmostEqual(float(audio.mean()), 0.0, places=5)
-        self.assertGreater(float(np.max(np.abs(audio))), 0.3)
-        self.assertEqual(kwargs["beam_size"], 5)
-        self.assertEqual(kwargs["no_speech_threshold"], 0.7)
+        self.assertGreater(float(np.max(np.abs(audio))), 0.15)
+        self.assertEqual(kwargs["beam_size"], 1)
+        self.assertEqual(kwargs["best_of"], 1)
+        self.assertEqual(kwargs["temperature"], 0.0)
+        self.assertTrue(kwargs["without_timestamps"])
+        self.assertEqual(kwargs["no_speech_threshold"], 0.6)
         self.assertFalse(kwargs["condition_on_previous_text"])
         self.assertFalse(kwargs["vad_filter"])
+
+        # Very quiet mic hiss is rejected before calling Whisper (prevents phantom hallucinations)
+        whisper.model.transcribe.reset_mock()
+        hiss = (np.array([20, -25, 15, -18], dtype="<i2")).tobytes()
+        self.assertEqual(whisper.transcribe(hiss), "")
+        whisper.model.transcribe.assert_not_called()
+
+        # High no_speech_prob segments are dropped
+        whisper.model.transcribe.return_value = (
+            [SimpleNamespace(text="you're", no_speech_prob=0.85, avg_logprob=-0.4)],
+            None,
+        )
+        self.assertEqual(whisper.transcribe(pcm), "")
+
+    def test_live_dictation_buffer_and_local_agreement_streaming(self):
+        vad = SimpleNamespace(is_speech=lambda frame, _: frame == SPEECH)
+        buf = LiveDictationBuffer(clause_gap=0.40, idle_exit=1.0, live_min_s=0.40, live_step_s=0.30, vad=vad)
+
+        # Feed 1.0s of speech -> emits incremental ("live", ...) snapshots while speaking
+        ev1 = buf.feed(SPEECH * 50)
+        live_evs = [e for e in ev1 if e[0] == "live"]
+        self.assertGreaterEqual(len(live_evs), 2)
+
+        # Brief 0.40s pause -> flushes completed clause without exiting live dictation
+        ev2 = buf.feed(SILENCE * 20)
+        self.assertEqual([e[0] for e in ev2], ["flush"])
+        self.assertEqual(ev2[0][1], 0)
+
+        # Prolonged silence after speech -> emits ("done", ...) to return to commands
+        ev3 = buf.feed(SILENCE * 60)
+        self.assertEqual([e[0] for e in ev3], ["done"])
+
+        # LocalAgreement-2 commits only agreed prefix, holds back frontier word, handles spacing & stop phrase
+        tracker = LiveAgreementTracker()
+        out1, stop1 = tracker.on_live(0, "Hello this is a life")
+        self.assertEqual((out1, stop1), ("", False))
+        out2, stop2 = tracker.on_live(0, "Hello, this is a live test")
+        self.assertEqual((out2, stop2), ("Hello, this is a", False))
+        # Trailing stop-dictation prefix is held back until confirmed
+        out3, stop3 = tracker.on_live(0, "Hello, this is a live test stop")
+        self.assertEqual((out3, stop3), (" live test", False))
+        out4, stop4 = tracker.on_live(0, "Hello, this is a live test stop dictating.")
+        self.assertEqual((out4, stop4), ("", True))
+        self.assertEqual(strip_stop_phrase("See you later, stop dictating!"), ("See you later", True))
+
+    @patch("pilot_voice.type_text")
+    @patch("pilot_voice.foreground_window", return_value=777)
+    def test_live_dictation_streams_chunks_and_stops_on_stop_phrase(self, _fg, mock_type):
+        events = queue.Queue()
+        engine = VoiceEngine(Router({}), events)
+        engine._reset = Mock()
+        transcripts = iter([
+            "Hello world this",
+            "Hello world this is live",
+            "Hello world this is live stop dictating",
+        ])
+        engine.whisper = Mock(transcribe=Mock(side_effect=lambda *_a, **_kw: next(transcripts)))
+        try:
+            with patch("pilot_voice.window_title", return_value="Untitled - Notepad"):
+                engine.begin_dictation()
+            # Replace VAD with deterministic fake speech detector
+            engine._dictation_buffer = LiveDictationBuffer(
+                clause_gap=0.40, idle_exit=1.2, live_min_s=0.40, live_step_s=0.40,
+                vad=SimpleNamespace(is_speech=lambda frame, _: frame == SPEECH),
+            )
+            system = object.__new__(VoiceSystem)
+            system.engine, system.events, system.hand = engine, events, None
+            system.act = Mock(dry=False)
+            system._poll_config = Mock()
+
+            # Step 1: initial live pass (buffers first pass)
+            engine._record_dictation(SPEECH * 20)
+            engine._dictation_pool.submit(lambda: None).result(timeout=2)
+            system.pump(None, 0)
+            # Step 2: second live pass agrees on "Hello world this" -> live-typed immediately!
+            engine._record_dictation(SPEECH * 20)
+            engine._dictation_pool.submit(lambda: None).result(timeout=2)
+            system.pump(None, 0)
+            # Step 3: pause flushes tail with "stop dictating" -> types " is live" and exits to LISTENING
+            engine._record_dictation(SILENCE * 25)
+            engine._dictation_pool.submit(lambda: None).result(timeout=2)
+            system.pump(None, 0)
+
+            typed = "".join(c.args[0] for c in mock_type.call_args_list)
+            self.assertEqual(typed, "Hello world this is live")
+            self.assertEqual(engine.status, "LISTENING")
+        finally:
+            engine.stop()
+
+    @patch("pilot_voice.type_text")
+    @patch("pilot_voice.foreground_window", return_value=777)
+    def test_inline_one_breath_dictation_strips_trigger_and_types(self, _fg, mock_type):
+        events = queue.Queue()
+        table = {"dictate": compile_command("dictate", {"builtin": "dictate", "fuzzy": False})}
+        engine = VoiceEngine(Router(table), events)
+        engine._reset = Mock()
+        engine._transcribe = Mock(return_value="dictate hello world")
+        engine.whisper = Mock(transcribe=Mock(return_value="Dictate, hello world."))
+        try:
+            with patch("pilot_voice.window_title", return_value="Untitled - Notepad"):
+                engine._on_utterance({"text": "dictate [unk]"}, b"pcm-bytes", False)
+            engine._dictation_future.result(timeout=2)
+            engine._poll_dictation()
+            system = object.__new__(VoiceSystem)
+            system.engine, system.events, system.hand = engine, events, None
+            system.act = Mock(dry=False)
+            system._poll_config = Mock()
+            system.pump(None, 0)
+            mock_type.assert_called_once_with("hello world.")
+
+            # Also handle 'dictate [unk]' in command guess when free transcript dropped 'dictate'
+            mock_type.reset_mock()
+            engine._transcribe = Mock(return_value="how do i say hello")
+            engine.whisper = Mock(transcribe=Mock(return_value="How do I say hello?"))
+            with patch("pilot_voice.window_title", return_value="Untitled - Notepad"):
+                engine._on_utterance(
+                    {"text": "dictate [unk]", "result": [{"word": "dictate", "conf": 1.0}]},
+                    b"pcm-bytes",
+                    False,
+                )
+            engine._dictation_future.result(timeout=2)
+            engine._poll_dictation()
+            system.pump(None, 0)
+            mock_type.assert_called_once_with("How do I say hello?")
+        finally:
+            engine.stop()
+
+    @patch("pilot_voice.type_text")
+    def test_dictation_from_pilot_preview_window_allows_typing_into_next_window(self, mock_type):
+        events = queue.Queue()
+        engine = VoiceEngine(Router({}), events)
+        engine._reset = Mock()
+        engine.whisper = Mock()
+        try:
+            with patch("pilot_voice.foreground_window", return_value=111), \
+                    patch("pilot_voice.window_title", return_value="Pilot"):
+                engine.begin_dictation()
+            self.assertIsNone(engine._dictation_target)
+            engine._dictation_future = Future()
+            engine._dictation_future.set_result("typed into notepad")
+            engine._poll_dictation()
+            system = object.__new__(VoiceSystem)
+            system.engine, system.events, system.hand = engine, events, None
+            system.act = Mock(dry=False)
+            system._poll_config = Mock()
+            with patch("pilot_voice.foreground_window", return_value=222):
+                system.pump(None, 0)
+            mock_type.assert_called_once_with("typed into notepad")
+        finally:
+            engine.stop()
+
+    def test_clean_dictation_text_strips_fillers_and_preserves_meaning(self):
+        self.assertEqual(clean_dictation_text("Um, we need to fix this."), "We need to fix this.")
+        self.assertEqual(clean_dictation_text("it seems to be oh"), "it seems to be")
+        self.assertEqual(
+            clean_dictation_text("it's saying, um, and, oh, we don't want that."),
+            "it's saying, and, we don't want that.",
+        )
+        self.assertEqual(clean_dictation_text("uhh I I think the the app works"), "I think the app works")
+        self.assertEqual(clean_dictation_text("Oh no, wait"), "Oh no, wait")
+        self.assertEqual(clean_dictation_text("oh yeah that works"), "oh yeah that works")
+        self.assertEqual(clean_dictation_text("erm hmm mhm"), "")
+        self.assertEqual(clean_dictation_text("Hello, world!"), "Hello, world!")
+
+    def test_live_agreement_tracker_cleans_fillers(self):
+        tracker = LiveAgreementTracker()
+        out, stopped = tracker.on_flush(0, "Um, hello uh world, oh, thanks.")
+        self.assertFalse(stopped)
+        self.assertEqual(out, "Hello world, thanks.")
+
+    @patch("pilot_voice.foreground_window", return_value=123)
+    def test_begin_dictation_with_initial_text_emits_and_stays_live(self, _):
+        events = queue.Queue()
+        engine = VoiceEngine(Router({}), events)
+        engine._reset = Mock()
+        engine.whisper = Mock()
+        try:
+            engine.begin_dictation(initial_text="Um, what are you doing")
+            self.assertEqual(engine.status, "DICTATING")
+            self.assertIsNotNone(engine._dictation_buffer)
+            self.assertTrue(engine._dictation_buffer.had_any_speech)
+            self.assertTrue(engine._live_tracker.typed_any)
+            kind, payload = events.get_nowait()
+            self.assertEqual(kind, "dictation_chunk")
+            self.assertEqual(payload[0], "What are you doing")
+            self.assertEqual(payload[1], 123)
+        finally:
+            engine.stop()
 
 
 if __name__ == "__main__":

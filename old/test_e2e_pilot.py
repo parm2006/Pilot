@@ -125,7 +125,7 @@ def _run_scripted_session(steps, extra_argv=None, with_voice=False, hand_seq=Non
         ctl_ref["ctl"] = ctl
         return None
 
-    preview = _FakePreview(keys=[255] * max(0, len(steps) - 1) + [ord("q")])
+    preview = _FakePreview(keys=[255] * max(0, len(steps) - 1) + [27])
     argv = list(extra_argv or [])
     if not with_voice:
         argv.append("--no-voice")
@@ -188,7 +188,7 @@ class EndToEndPilotTests(unittest.TestCase):
             steps.append(_obs_step(yaw=8.0, pitch=-4.0, bl=0.88, br=0.88))
         for _ in range(3):
             steps.append(_obs_step(yaw=8.0, pitch=-4.0, bl=0.05, br=0.05))
-        # Deliberate 22-frame primary (left) wink -> clicks at frames 7, 14, 21
+        # Deliberate 22-frame primary (left) wink -> clicks at frames 4, 11, 18
         for _ in range(22):
             steps.append(_obs_step(yaw=8.0, pitch=-4.0, bl=0.85, br=0.05))
         steps.append(_obs_step(yaw=8.0, pitch=-4.0, bl=0.05, br=0.05))
@@ -250,6 +250,60 @@ class EndToEndPilotTests(unittest.TestCase):
         m_pause = _run_scripted_session(steps_pause)
         self.assertEqual(len([a for a in m_pause.actions if a[0] == "down"]), 1)
         self.assertEqual(len([a for a in m_pause.actions if a[0] == "up"]), 1)
+
+    def test_both_eyes_closed_pauses_and_closes_again_unpauses_hands_free(self):
+        steps = []
+        # 1) Move right actively
+        steps.extend([_obs_step(yaw=8.0, bl=0.05, br=0.05) for _ in range(5)])
+        # 2) Close both eyes >= 1.2s -> pauses cursor
+        steps.extend([_obs_step(yaw=8.0, bl=0.88, br=0.88) for _ in range(42)])
+        # 3) Open eyes and sweep head far left while PAUSED -> must NOT move cursor
+        steps.extend([_obs_step(yaw=-12.0, bl=0.05, br=0.05) for _ in range(10)])
+        # 4) Close both eyes >= 1.2s again -> unpauses cursor hands-free
+        steps.extend([_obs_step(yaw=-12.0, bl=0.88, br=0.88) for _ in range(42)])
+        # 5) Open eyes and move left -> cursor resumes moving leftward
+        steps.extend([_obs_step(yaw=-12.0, bl=0.05, br=0.05) for _ in range(8)])
+
+        mouse = _run_scripted_session(steps)
+        moves = [a for a in mouse.actions if a[0] == "move"]
+        # Should reach right side before pause (> 960), freeze during step 3, and move left after unpause (< 960)
+        self.assertTrue(any(x > 1100 for _, x, _ in moves))
+        self.assertLess(moves[-1][1], 850)
+
+    def test_unpause_requires_looking_at_camera(self):
+        steps = []
+        # 1) Pause normally by closing both eyes >= 1.2s
+        steps.extend([_obs_step(yaw=0.0, pitch=0.0, bl=0.88, br=0.88) for _ in range(42)])
+        # 2) Open eyes, then close both eyes >= 1.2s while looking far away -> must STAY PAUSED
+        steps.extend([_obs_step(yaw=24.0, pitch=18.0, bl=0.05, br=0.05) for _ in range(5)])
+        steps.extend([_obs_step(yaw=24.0, pitch=18.0, bl=0.88, br=0.88) for _ in range(42)])
+        # 3) Move head left while looking away -> still paused so cursor must NOT move left
+        steps.extend([_obs_step(yaw=-10.0, pitch=0.0, bl=0.05, br=0.05) for _ in range(5)])
+        # 4) Look at camera and close both eyes >= 1.2s -> UNPAUSES, then moves left
+        steps.extend([_obs_step(yaw=0.0, pitch=0.0, bl=0.88, br=0.88) for _ in range(42)])
+        steps.extend([_obs_step(yaw=-10.0, pitch=0.0, bl=0.05, br=0.05) for _ in range(6)])
+
+        mouse = _run_scripted_session(steps)
+        moves = [a for a in mouse.actions if a[0] == "move"]
+        # Only moves after step 4 unpause (leftward < 900)
+        self.assertTrue(moves)
+        self.assertLess(moves[-1][1], 900)
+        # Never jumped far right during step 2-3 while paused
+        self.assertLessEqual(max(x for _, x, _ in moves), 1000)
+
+    def test_dev_preview_scales_2_5x(self):
+        with patch.object(pilot.cv2, "namedWindow"):
+            prev = pilot.Preview(width=1200, screen=(2496, 1664))
+        self.assertEqual((prev.width, prev.height), (1200, 900))
+        frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        obs = pilot.Obs(
+            t=0.0, yaw=1.0, pitch=-1.0, gaze=np.zeros(2), gaze_fresh=True,
+            blink_l=0.1, blink_r=0.2, jaw=0.0, pts=np.full((478, 2), 0.5, dtype=np.float32),
+        )
+        hud = pilot.Hud(state="TRACKING", input="head", pos=(1248, 832), screen=(2496, 1664),
+                        fps=30.0, voice="VOICE: LISTENING", heard="dictate")
+        rendered = prev.render(frame, obs, hud)
+        self.assertEqual(rendered.shape, (900, 1200, 3))
 
     @patch("pilot_voice.launch_app")
     def test_integrated_voice_commands_apps_hand_mute_and_stop(self, mock_launch):
@@ -358,10 +412,83 @@ class DictationAndRoutingRobustnessTests(unittest.TestCase):
         self.assertGreaterEqual(len(table), 200)
         self.assertIn("minConfidence", settings)
         for required in (
-            "copy", "paste", "undo", "comment line", "tab one", "tab nine",
-            "incognito window", "triple click", "dictate", "stop pilot", "center cursor",
+            "copy", "paste", "undo", "comment line", "tab one", "tab two", "tab 2", "tab nine", "tab 9",
+            "f 4", "incognito window", "triple click", "dictate", "dictation",
+            "pause", "resume", "start", "stop pilot", "center cursor",
         ):
             self.assertIn(required, table)
+
+    def test_cursor_and_winks_freeze_while_dictating_and_resume_cleanly(self):
+        steps = [_obs_step(yaw=0.0, pitch=0.0) for _ in range(3)]
+        # During steps 3..9: sweep head far right & wink left eye while DICTATING -> must NOT move or click
+        for _ in range(7):
+            steps.append(_obs_step(yaw=14.0, pitch=-6.0, bl=0.90, br=0.05))
+        # Steps 10..14: dictation ends, head moves left -> cursor must resume moving leftward
+        for _ in range(5):
+            steps.append(_obs_step(yaw=-10.0, pitch=0.0, bl=0.05, br=0.05))
+
+        def set_dictating(status):
+            def _hook(vs, _ctl, _m):
+                vs.engine.status = status
+            return _hook
+
+        mouse = _run_scripted_session(
+            steps,
+            with_voice=True,
+            hook_step={3: set_dictating("DICTATING"), 10: set_dictating("LISTENING")},
+        )
+        clicks = [a for a in mouse.actions if a[0] == "click"]
+        self.assertEqual(clicks, [])
+        moves = [a for a in mouse.actions if a[0] == "move"]
+        self.assertTrue(moves)
+        # Never jumped far right during dictation, and moved left after resuming
+        self.assertLessEqual(max(x for _, x, _ in moves), 1050)
+        self.assertLess(moves[-1][1], 900)
+
+    def test_mic_cursor_shows_on_dictation_and_restores_on_exit(self):
+        steps = [_obs_step(yaw=0.0, pitch=0.0) for _ in range(3)]
+        steps.extend([_obs_step(yaw=10.0, pitch=0.0) for _ in range(3)])
+        steps.extend([_obs_step(yaw=0.0, pitch=0.0) for _ in range(3)])
+
+        fake_mic = Mock()
+
+        def set_dictating(status):
+            def _hook(vs, _ctl, _m):
+                vs.engine.status = status
+            return _hook
+
+        with patch.object(pilot, "MicCursor", return_value=fake_mic):
+            _run_scripted_session(
+                steps,
+                with_voice=True,
+                hook_step={2: set_dictating("DICTATING"), 5: set_dictating("LISTENING")},
+            )
+        fake_mic.show.assert_called_once()
+        self.assertGreaterEqual(fake_mic.restore.call_count, 2)  # dictation end + finally cleanup
+
+    def test_voice_pause_and_resume_take_effect_immediately(self):
+        steps = [_obs_step(yaw=0.0, pitch=0.0) for _ in range(3)]
+        # Step 3: say 'pause pilot' and immediately swing head right for 5 frames -> must NOT move
+        steps.extend([_obs_step(yaw=14.0, pitch=0.0) for _ in range(5)])
+        # Step 8: say 'resume pilot' and swing head left -> must move left immediately
+        steps.extend([_obs_step(yaw=-12.0, pitch=0.0) for _ in range(6)])
+
+        def say(phrase):
+            def _hook(vs, _ctl, _m):
+                vs.engine._on_utterance({"text": phrase}, b"\x00" * 10000, vs.engine.paused)
+            return _hook
+
+        mouse = _run_scripted_session(
+            steps,
+            with_voice=True,
+            hook_step={3: say("pause pilot"), 8: say("resume pilot")},
+        )
+        moves = [a for a in mouse.actions if a[0] == "move"]
+        self.assertTrue(moves)
+        # Paused immediately on step 3 so head swing right never pushed cursor past center
+        self.assertLessEqual(max(x for _, x, _ in moves), 1000)
+        # Resumed immediately on step 8 and moved left
+        self.assertLess(moves[-1][1], 880)
 
 
 class WakeListenerFunctionalTests(unittest.TestCase):
@@ -374,10 +501,13 @@ $tokens = $errors = $null
 [System.Management.Automation.Language.Parser]::ParseFile('{listener}', [ref]$tokens, [ref]$errors) | Out-Null
 if ($errors) {{ throw ($errors -join '; ') }}
 . '{listener}'
-if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.80; Text='pilot'}}))) {{ throw 'pilot rejected' }}
+if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.80; Text='hey pilot'}}))) {{ throw 'hey pilot rejected' }}
 if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.80; Text='start pilot'}}))) {{ throw 'start pilot rejected' }}
+if (Test-WakeResult ([pscustomobject]@{{Confidence=0.95; Text='pilot'}})) {{ throw 'bare pilot accepted' }}
 if (Test-WakeResult ([pscustomobject]@{{Confidence=0.80; Text='autopilot'}})) {{ throw 'autopilot accepted' }}
-if (Test-WakeResult ([pscustomobject]@{{Confidence=0.50; Text='pilot'}})) {{ throw 'low conf accepted' }}
+if (Test-WakeResult ([pscustomobject]@{{Confidence=0.60; Text='hey pilot'}})) {{ throw 'low conf accepted' }}
+if (Test-WakeResult ([pscustomobject]@{{Confidence=0.95; Text='hey pilot'; Grammar=[pscustomobject]@{{Name='BackgroundDictation'}}}})) {{ throw 'dictation grammar accepted' }}
+if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.85; Text='hey pilot'; Grammar=[pscustomobject]@{{Name='WakeCommands'}}}}))) {{ throw 'WakeCommands grammar rejected' }}
 $m = [System.Threading.Mutex]::new($false, 'Local\\Pilot.TestWake.' + [guid]::NewGuid().ToString('N'))
 try {{
     if (-not (Enter-Mutex $m 100)) {{ throw 'Enter-Mutex failed' }}

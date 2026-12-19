@@ -1,10 +1,13 @@
 import copy
 import importlib.util
+import json
 import math
 from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import threading
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -89,27 +92,61 @@ class WinkDetectorTests(unittest.TestCase):
     def _make_detector(self):
         return WinkDetector(copy.deepcopy(DEFAULT_WINK), long_hold=0.18, min_frames=2)
 
-    def test_primary_wink_clicks_at_frames_7_14_21_and_rearms(self):
+    def test_primary_wink_clicks_at_frames_4_11_18_and_rearms(self):
         det = self._make_detector()
         fired_frames = []
         t = 1.0
-        for frame in range(1, 26):
+        for frame in range(1, 22):
             t += 1.0 / 30.0
             ev = det.update(t, 0.85, 0.05)
             if any(side == "left" for side, _ in ev):
                 fired_frames.append(frame)
-        self.assertEqual(fired_frames, [7, 14, 21])
+        self.assertEqual(fired_frames, [4, 11, 18])
 
-        # Reopen eye to re-arm, then confirm frame 7 clicks again.
+        # Reopen eye to re-arm, then confirm quick 4-frame wink clicks again.
         t += 1.0 / 30.0
         det.update(t, 0.05, 0.05)
         rearmed_frames = []
-        for frame in range(1, 10):
+        for frame in range(1, 8):
             t += 1.0 / 30.0
             ev = det.update(t, 0.85, 0.05)
             if any(side == "left" for side, _ in ev):
                 rearmed_frames.append(frame)
-        self.assertEqual(rearmed_frames, [7])
+        self.assertEqual(rearmed_frames, [4])
+
+    def test_quick_wink_with_sympathetic_squint_clicks_while_blink_never_clicks(self):
+        det = self._make_detector()
+        t = 1.0
+        clicks = []
+        # Quick 4-frame single-eye wink with mild sympathetic squint on right eye (0.54 vs 0.38)
+        for _ in range(4):
+            t += 1.0 / 30.0
+            clicks.extend(side for side, _ in det.update(t, 0.54, 0.38) if side == "left")
+        self.assertEqual(clicks, ["left"])
+
+        # Reopen, then symmetric blink (even slightly uneven 0.78 vs 0.70) must NEVER click
+        t += 1.0 / 30.0
+        det.update(t, 0.15, 0.15)
+        blink_clicks = []
+        for _ in range(8):
+            t += 1.0 / 30.0
+            blink_clicks.extend(side for side, _ in det.update(t, 0.78, 0.70) if side in ("left", "right"))
+        self.assertEqual(blink_clicks, [])
+
+    def test_primary_wink_survives_single_frame_sympathetic_squint_dip(self):
+        det = self._make_detector()
+        t = 1.0
+        clicks = []
+        # Peak 0.85, then 1 frame where left is still closed (0.50 >= close_l) but right twitches (0.40).
+        for bl, br in ((0.85, 0.05), (0.85, 0.05), (0.50, 0.40), (0.85, 0.05), (0.85, 0.05)):
+            t += 1.0 / 30.0
+            clicks.extend(side for side, _ in det.update(t, bl, br) if side == "left")
+        self.assertEqual(clicks, ["left"])
+
+        # Reopening below close_l with a sharp drop from peak still resets immediately.
+        t += 1.0 / 30.0
+        det.update(t, 0.35, 0.05)
+        self.assertIsNone(det.state["left"]["since"])
 
     def test_natural_blink_is_ignored(self):
         det = self._make_detector()
@@ -143,6 +180,40 @@ class WinkDetectorTests(unittest.TestCase):
         self.assertIsNone(det.both_since)
         self.assertIsNone(det.state["left"]["since"])
         self.assertIsNone(det.state["right"]["since"])
+
+    def test_relaxed_ir_open_eyes_never_stick_frozen_and_pause_rearms(self):
+        prof = copy.deepcopy(DEFAULT_WINK)
+        prof["left"]["close"] = 0.40
+        prof["right"]["close"] = 0.38
+        det = WinkDetector(prof, long_hold=0.18, min_frames=2)
+
+        # Relaxed / downward-looking open eyes in IR (0.34-0.42) must NOT freeze cursor
+        for i in range(20):
+            t = 1.0 + i * 0.033
+            det.update(t, 0.40, 0.34)
+            self.assertFalse(det.frozen(t))
+
+        # Deliberate soft left wink (below 0.50 freeze_thr, above calibrated 0.40) DOES freeze aim
+        det.update(2.0, 0.44, 0.12)
+        self.assertTrue(det.frozen(2.0))
+
+        # Slightly droopy non-wink/non-pause eyes (>=0.50, <0.55 min) cap freeze at 0.45s
+        det.clear()
+        det.update(3.0, 0.52, 0.48)
+        self.assertTrue(det.frozen(3.05))
+        for i in range(1, 25):
+            t = 3.0 + i * 0.033
+            det.update(t, 0.52, 0.48)
+        self.assertFalse(det.frozen(3.0 + 24 * 0.033))
+
+        # Pause re-arms reliably when eyes open back to relaxed IR level (~0.40)
+        det.clear()
+        det.update(5.0, 0.80, 0.80)
+        ev = det.update(6.3, 0.80, 0.80)
+        self.assertEqual(ev, [("toggle_pause", False)])
+        self.assertFalse(det.pause_armed)
+        det.update(6.5, 0.40, 0.38)
+        self.assertTrue(det.pause_armed)
 
 
 class OneEuroTests(unittest.TestCase):
@@ -246,13 +317,6 @@ class CursorEngineTests(unittest.TestCase):
         eng.rewind(2.0)
         np.testing.assert_allclose(eng.pos, [200.0, 300.0])
 
-    def test_deadzone_is_clamped_in_joystick_mode(self):
-        eng = CursorEngine(1920, 1080, _LinearMapper(1920, 1080), control="joystick", deadzone=1.5)
-        self.assertEqual(eng.dz, 0.9)
-        eng.update(1.0, [500.0, 0.0, 0.0, 0.0])
-        pos = eng.update(1.05, [500.0, 0.0, 0.0, 0.0])
-        self.assertTrue(np.all(np.isfinite(pos)))
-
 
 class MiscTrackingTests(unittest.TestCase):
     def test_eye_openness_geometry(self):
@@ -271,14 +335,20 @@ class MiscTrackingTests(unittest.TestCase):
         self.assertEqual(FaceTracker.eye_openness(pix, EYE_R, EYE_R_LIDS), 1.0)
         self.assertEqual(FaceTracker.eye_openness(pix, EYE_L, EYE_L_LIDS), 0.0)
 
-    def test_keymap_uppercase_and_defaults(self):
-        for ch in ("Q", "P", "W", "M", "I", "V"):
-            self.assertIn(ord(ch), KEYMAP)
+    def test_keymap_esc_only_and_defaults(self):
+        self.assertEqual(KEYMAP, {27: "quit"})
         args = parse_args([])
-        self.assertEqual(args.whisper_model, "distil-medium.en")
-        self.assertEqual(args.dictation_gap, 1.0)
-        self.assertEqual(args.drag_hold, 0.50)
+        self.assertEqual(args.whisper_model, "base.en")
+        self.assertEqual(args.dictation_gap, 0.75)
+        self.assertEqual(args.long_hold, 0.14)
+        self.assertEqual(args.drag_hold, 0.40)
+        self.assertEqual(args.cam_width, 640)
+        self.assertEqual(args.cam_height, 480)
         self.assertFalse(args.no_eye_drag)
+        self.assertFalse(hasattr(args, "control"))
+        self.assertFalse(hasattr(args, "speed"))
+        self.assertFalse(hasattr(args, "deadzone"))
+        self.assertFalse(hasattr(args, "night_mode"))
         self.assertFalse(hasattr(args, "mouth_drag"))
         self.assertFalse(hasattr(pilot, "MouthDrag"))
 
@@ -349,6 +419,15 @@ class EyeDragTests(unittest.TestCase):
         ev = det.update(2.25, 0.85, 0.85)
         self.assertEqual(ev, [("toggle_pause", False)])
 
+    def test_clear_keep_pause_preserves_unpause_timer(self):
+        det = self._make_detector(pause_hold=1.2)
+        det.pause_armed = True
+        det.update(10.0, 0.85, 0.85)
+        self.assertEqual(det.both_since, 10.0)
+        det.clear(keep_pause=True)
+        self.assertEqual(det.both_since, 10.0)
+        self.assertEqual(det.update(11.3, 0.85, 0.85), [("toggle_pause", False)])
+
     def test_no_right_click_and_no_eye_drag_are_independent(self):
         # --no-right-click: right click suppressed, eye drag still works
         det_drag_only = self._make_detector(right_click_enabled=False, eye_drag_enabled=True)
@@ -374,6 +453,110 @@ class EyeDragTests(unittest.TestCase):
 
         eng.end_drag(3.0)
         np.testing.assert_allclose(eng.drag_offset, [0.0, 0.0])
+
+    def test_secondary_drag_survives_wobble_and_open_eye_squint(self):
+        det = WinkDetector(copy.deepcopy(DEFAULT_WINK), long_hold=0.18, drag_hold=0.45, min_frames=2)
+        t = 1.00
+        det.update(t, 0.05, 0.85)
+        # Wobble dip (peak 0.85 -> 0.55) + 1 marginal frame must NOT drop drag or misfire right click
+        det.update(1.20, 0.05, 0.55)
+        det.update(1.30, 0.25, 0.42)
+        det.update(1.40, 0.05, 0.78)
+        ev = det.update(1.50, 0.05, 0.80)
+        self.assertEqual(ev, [("drag_start", True)])
+        self.assertTrue(det.is_eye_dragging)
+        # Mild squinting on left eye (bl=0.42 < 0.55) must keep drag unfrozen; full blink (bl=0.85) freezes
+        det.update(1.55, 0.42, 0.80)
+        self.assertFalse(det.frozen(1.55))
+        det.update(1.60, 0.85, 0.80)
+        self.assertTrue(det.frozen(1.60))
+
+    def test_load_profile_returns_empty_when_missing(self):
+        with TemporaryDirectory() as tmp:
+            with patch.object(pilot, "PROFILE_PATH", Path(tmp) / "missing.json"):
+                self.assertEqual(pilot.load_profile(2496, 1664), {})
+
+    def test_load_profile_rescales_points_when_screen_changes(self):
+        saved = {
+            "F": [[0.0, 0.0, 0.0, 0.0]] * 9,
+            "P": [[960, 540], [1920, 1080]],
+            "wink": copy.deepcopy(DEFAULT_WINK),
+            "screen": [1920, 1080],
+        }
+        with TemporaryDirectory() as tmp:
+            p = Path(tmp) / "profile.json"
+            p.write_text(json.dumps(saved), encoding="utf-8")
+            with patch.object(pilot, "PROFILE_PATH", p):
+                loaded = pilot.load_profile(2496, 1664)
+        self.assertEqual(loaded["screen"], [2496, 1664])
+        self.assertEqual(loaded["P"], [[1248.0, 832.0], [2496.0, 1664.0]])
+
+    def test_fullscreen_and_preview_bring_windows_to_front(self):
+        front_calls = []
+        with patch.object(pilot.cv2, "namedWindow"), \
+             patch.object(pilot.cv2, "setWindowProperty"), \
+             patch.object(pilot.cv2, "imshow"), \
+             patch.object(pilot.cv2, "waitKey", return_value=255), \
+             patch.object(pilot.cv2, "getWindowProperty", return_value=1.0), \
+             patch.object(pilot.cv2, "moveWindow"), \
+             patch.object(pilot, "bring_window_to_front", side_effect=lambda t, topmost=True: front_calls.append((t, topmost))):
+            fs = pilot.Fullscreen(800, 600)
+            fs.show(fs.blank())
+            fs.show(fs.blank())
+            pv = pilot.Preview(width=320, screen=(1920, 1080))
+            pv.show(np.zeros((240, 320, 3), dtype=np.uint8))
+            pv.show(np.zeros((240, 320, 3), dtype=np.uint8))
+
+        self.assertEqual(front_calls, [
+            (pilot.Fullscreen.NAME, True),
+            (pilot.Fullscreen.NAME, True),
+            (pilot.Preview.NAME, False),
+        ])
+
+
+class SmoothCursorUpgradeTests(unittest.TestCase):
+    def test_one_euro_clamps_large_dt_gaps(self):
+        filt = OneEuro(min_cutoff=0.35, beta=2.8, scale=2202.9, speed_floor=0.015)
+        filt(np.array([500.0, 500.0]), 1.0)
+        # 5-second hiccup must NOT jump straight to raw target (alpha would be ~1.0 without dt cap)
+        out = filt(np.array([900.0, 500.0]), 6.0)
+        self.assertLess(out[0], 850.0)
+        self.assertGreater(out[0], 500.0)
+
+    def test_cursor_engine_rejects_single_frame_spike_and_passes_real_sweep(self):
+        eng = CursorEngine(1920, 1080, _LinearMapper(1920, 1080), smoothing=0.6)
+        eng.update(1.00, [0.0, 0.0, 0.0, 0.0])
+        before = eng.pos[0]
+        # Single-frame 900 px landmark glitch (> 0.22 * diag) must be held back
+        eng.update(1.033, [900.0, 0.0, 0.0, 0.0])
+        self.assertAlmostEqual(eng.pos[0], before, delta=1.0)
+        # Snapping right back leaves zero spike displacement
+        eng.update(1.066, [0.0, 0.0, 0.0, 0.0])
+        self.assertAlmostEqual(eng.pos[0], before, delta=1.0)
+        # Two consecutive frames at the new spot confirm a real fast move
+        eng.update(1.099, [900.0, 0.0, 0.0, 0.0])
+        eng.update(1.132, [900.0, 0.0, 0.0, 0.0])
+        self.assertGreater(eng.pos[0], before + 5.0)
+
+    def test_cursor_engine_step_interpolates_smoothly_and_rewind_caps_distance(self):
+        eng = CursorEngine(1920, 1080, _LinearMapper(1920, 1080), smoothing=0.4)
+        eng.update(1.000, [0.0, 0.0, 0.0, 0.0])
+        eng.update(1.033, [300.0, 0.0, 0.0, 0.0])
+        p_cam = eng.pos[0]
+        # Three 120 Hz display steps smoothly advance toward target without new camera frames
+        for k in range(1, 4):
+            eng.step(1.033 + k * (1.0 / 120.0))
+        self.assertGreater(eng.pos[0], p_cam)
+
+        # Capped rewind never yanks cursor more than max_dist
+        eng.hist.clear()
+        eng.hist.append((1.0, np.array([100.0, 100.0])))
+        eng.pos[:] = [400.0, 100.0]
+        eng.rewind(1.0, max_dist=35.0)
+        np.testing.assert_allclose(eng.pos, [365.0, 100.0])
+
+    def test_deadband_default_is_smooth(self):
+        self.assertEqual(parse_args([]).deadband, 1.5)
 
 
 if __name__ == "__main__":

@@ -21,8 +21,9 @@ pilot = importlib.util.module_from_spec(_spec)
 sys.modules["pilot_rob_target"] = pilot
 _spec.loader.exec_module(pilot)
 
-from pilot_snap import ClickSnapper, UIElementInfo
-from pilot_voice import Router, VoiceEngine
+from pilot_ir import AutoCamera, IRExposureController, NightVisionSwitch, StrobeFilter, decode_ir_buffer, frame_luma, has_ir_camera
+from pilot_snap import ClickSnapper, UIAElement, UIElementInfo, _dedupe_and_sort_elements, match_element_by_name
+from pilot_voice import Router, VoiceEngine, parse_click_element, parse_click_number
 import pilot_app
 import pilot_startup
 
@@ -75,34 +76,152 @@ class ClickSnapperTests(unittest.TestCase):
             snapper.close()
 
 
-class NightEnhancerTests(unittest.TestCase):
-    def test_auto_on_off_modes_and_bright_vs_dark_frames(self):
-        bright = np.full((64, 64, 3), 150, dtype=np.uint8)
-        dark = np.full((64, 64, 3), 18, dtype=np.uint8)
-        dark[16:48, 16:48] = 32
+class IRNightVisionTests(unittest.TestCase):
+    def test_decode_ir_buffer_formats_and_stride(self):
+        # NV12 limited range [16..235] -> [0..255] with row padding stride=10 for width=8
+        raw_nv12 = np.zeros((4, 10), dtype=np.uint8)
+        raw_nv12[:, :8] = 16
+        raw_nv12[1, 2] = 235
+        dec = decode_ir_buffer(raw_nv12.tobytes(), 8, 4, "NV12", stride=10)
+        self.assertEqual(dec.shape, (4, 8))
+        self.assertEqual(int(dec[0, 0]), 0)
+        self.assertEqual(int(dec[1, 2]), 255)
 
-        enh_auto = pilot.NightEnhancer(mode="auto", dark_thr=85.0)
-        out_b, on_b = enh_auto.enhance(bright)
-        self.assertFalse(on_b)
-        self.assertIs(out_b, bright)
+        # L8 passthrough
+        raw_l8 = np.arange(24, dtype=np.uint8).reshape(4, 6)
+        dec_l8 = decode_ir_buffer(raw_l8, 6, 4, "L8")
+        self.assertTrue(np.array_equal(dec_l8, raw_l8))
 
-        out_d, on_d = enh_auto.enhance(dark)
-        self.assertTrue(on_d)
-        self.assertGreater(float(out_d.mean()), float(dark.mean()) + 30.0)
+        # YUY2 extracts even Y bytes
+        yuy2 = np.zeros((4, 8), dtype=np.uint8)
+        yuy2[:, 0::2] = 126
+        dec_yuy2 = decode_ir_buffer(yuy2, 4, 4, "YUY2")
+        self.assertEqual(dec_yuy2.shape, (4, 4))
+        self.assertGreater(int(dec_yuy2.mean()), 120)
 
-        enh_on = pilot.NightEnhancer(mode="on")
-        out_b2, on_b2 = enh_on.enhance(bright)
-        self.assertTrue(on_b2)
-        self.assertEqual(out_b2.shape, bright.shape)
+        # L16 scales 16-bit dynamic range cleanly to uint8
+        raw_l16 = np.full((8, 8), 1000, dtype=np.uint16)
+        raw_l16[4:, 4:] = 4000
+        dec_l16 = decode_ir_buffer(raw_l16.tobytes(), 8, 8, "L16")
+        self.assertEqual(dec_l16.shape, (8, 8))
+        self.assertGreater(int(dec_l16[5, 5]), 240)
+        self.assertLess(int(dec_l16[0, 0]), 80)
 
-        enh_off = pilot.NightEnhancer(mode="off")
-        out_d2, on_d2 = enh_off.enhance(dark)
-        self.assertFalse(on_d2)
-        self.assertIs(out_d2, dark)
+    def test_strobe_filter_handles_alternating_steady_and_metadata(self):
+        sf = StrobeFilter()
+        # Alternating dark (15) / lit (65) Windows Hello strobe
+        self.assertFalse(sf.accept(15.0))
+        self.assertTrue(sf.accept(65.0))
+        self.assertFalse(sf.accept(15.2))
+        self.assertAlmostEqual(sf.last_ambient, 15.2)
+        self.assertTrue(sf.accept(64.8))
+        # Completely black startup frames rejected even with metadata=1
+        self.assertFalse(sf.accept(0.0, illum_meta=1))
+        self.assertTrue(sf.accept(50.0, illum_meta=1))
+        self.assertFalse(sf.accept(14.0, illum_meta=0))
 
-        self.assertEqual(enh_auto.cycle(), "on")
-        self.assertEqual(enh_auto.cycle(), "off")
-        self.assertEqual(enh_auto.cycle(), "auto")
+        # Steady always-on IR camera accepts every lit frame
+        sf_steady = StrobeFilter()
+        self.assertTrue(sf_steady.accept(55.0))
+        self.assertTrue(sf_steady.accept(54.5))
+        self.assertTrue(sf_steady.accept(55.2))
+
+    def test_exposure_controller_deadband_and_sunlight_flood(self):
+        ctl = IRExposureController(min_ticks=5_000, max_ticks=2_000_000, initial_ticks=35_000)
+        # Inside comfort deadband (p92=170, sat=0%) -> never tweaks exposure
+        good = np.full((60, 60), 170, dtype=np.uint8)
+        for i in range(30):
+            self.assertIsNone(ctl.update(good, i * 0.033))
+        self.assertEqual(ctl.ticks, 35_000)
+        self.assertFalse(ctl.flooded)
+
+        # Overexposed frame -> steps exposure down after streak + interval
+        bright = np.full((60, 60), 255, dtype=np.uint8)
+        changes = [ctl.update(bright, 2.0 + i * 0.033) for i in range(25)]
+        self.assertTrue(any(c is not None and c < 35_000 for c in changes))
+
+        # Underexposed frame -> steps exposure up
+        ctl2 = IRExposureController(min_ticks=5_000, max_ticks=2_000_000, initial_ticks=20_000)
+        dim = np.full((60, 60), 60, dtype=np.uint8)
+        changes2 = [ctl2.update(dim, i * 0.033) for i in range(25)]
+        self.assertTrue(any(c is not None and c > 20_000 for c in changes2))
+
+        # Direct sunlight flooding at minimum exposure -> flooded after 2.5s
+        ctl3 = IRExposureController(min_ticks=5_000, max_ticks=2_000_000, initial_ticks=5_000)
+        for i in range(40):
+            ctl3.update(bright, i * 0.1, ambient=120.0)
+        self.assertTrue(ctl3.flooded)
+
+    def test_night_vision_switch_and_auto_camera_lifecycle(self):
+        # Single cold-start black frame must NOT trigger IR
+        sw = NightVisionSwitch()
+        self.assertFalse(sw.want_ir(0.0, 0.0, False))
+        self.assertFalse(sw.want_ir(1.0, 0.0, False))  # only 2 frames < MIN_DARK_FRAMES
+
+        # AutoCamera switches RGB -> IR in dark room, then back to RGB on sunlight flood
+        class _FakeCam:
+            def __init__(self, val, name="cam", flooded=False):
+                self.val = val
+                self.name = name
+                self.flooded = flooded
+                self.released = False
+
+            def isOpened(self):
+                return not self.released
+
+            def read(self):
+                return True, np.full((32, 32, 3), self.val, dtype=np.uint8)
+
+            def release(self):
+                self.released = True
+
+        rgb1 = _FakeCam(6, "RGB1")
+        rgb2 = _FakeCam(140, "RGB2")
+        ir1 = _FakeCam(120, "Surface IR", flooded=False)
+        rgb_pool = [rgb2]
+        cam = AutoCamera(rgb1, lambda: rgb_pool.pop(0), lambda: ir1)
+
+        t = 0.0
+        switched = False
+        for _ in range(15):
+            ok, f = cam.read()
+            self.assertTrue(ok)
+            self.assertLess(frame_luma(f), 10.0)
+            t += 0.1
+            if cam.notify(t, False):
+                switched = True
+                break
+        self.assertTrue(switched)
+        self.assertTrue(cam.is_ir)
+        self.assertTrue(rgb1.released)
+
+        # Sunlight flood switches back to RGB after cooldown + FLOOD_HOLD
+        ir1.flooded = True
+        switched_back = False
+        for _ in range(70):
+            t += 0.1
+            if cam.notify(t, False):
+                switched_back = True
+                break
+        self.assertTrue(switched_back)
+        self.assertFalse(cam.is_ir)
+        self.assertTrue(ir1.released)
+        cam.release()
+        self.assertTrue(rgb2.released)
+
+    def test_preview_render_fits_square_ir_frame_without_resizing_window(self):
+        prev = object.__new__(pilot.Preview)
+        prev.width, prev.height = 480, 360
+        ir_frame = np.full((604, 644, 3), 100, dtype=np.uint8)
+        obs = pilot.Obs(t=0.0, yaw=0.0, pitch=0.0, gaze=np.zeros(2), gaze_fresh=True,
+                        blink_l=0.1, blink_r=0.1, jaw=0.0, pts=np.full((478, 2), 0.5, np.float32))
+        hud = pilot.Hud(ir=True)
+        out = prev.render(ir_frame, obs, hud)
+        self.assertEqual(out.shape, (360, 480, 3))
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_has_ir_camera_smoke(self):
+        self.assertIsInstance(has_ir_camera(use_cache=False), bool)
 
 
 class ReconnectTests(unittest.TestCase):
@@ -165,7 +284,7 @@ class ReconnectTests(unittest.TestCase):
 
             def show(self, _img):
                 self.count += 1
-                return ord("q") if cam2.calls >= 3 else 255
+                return 27 if cam2.calls >= 3 else 255
 
         mouse = SimpleNamespace(W=W, H=H, x=W // 2, y=H // 2, pg=Mock(),
                                 move=Mock(), click=Mock(), down=Mock(), up=Mock())
@@ -283,6 +402,51 @@ class InstallerAndCIContractTests(unittest.TestCase):
         self.assertIn("unittest discover -s old -p 'test_*.py'", wf)
         self.assertIn("py_compile", wf)
         self.assertIn("pilot_snap.py", wf)
+
+
+class FastUIAAndVoiceActionTests(unittest.TestCase):
+    def test_match_element_by_name_priority_and_dedupe_sort(self):
+        els = _dedupe_and_sort_elements([
+            ("Submit form", 50000, (100, 200, 220, 240)),
+            ("Submit", 50000, (102, 202, 218, 238)),  # duplicate center, smaller -> wins
+            ("Settings", 50000, (10, 10, 90, 40)),
+            ("Sign In", 50005, (200, 10, 280, 40)),
+        ])
+        self.assertEqual([e.index for e in els], [1, 2, 3])
+        self.assertEqual([e.name for e in els], ["Settings", "Sign In", "Submit"])
+        self.assertEqual(match_element_by_name(els, "submit").name, "Submit")
+        self.assertEqual(match_element_by_name(els, "sign in").name, "Sign In")
+        self.assertEqual(match_element_by_name(els, "sett").name, "Settings")
+        self.assertIsNone(match_element_by_name(els, "nonexistent button"))
+
+    def test_parse_click_number_and_element(self):
+        self.assertEqual(parse_click_number("click 12"), 12)
+        self.assertEqual(parse_click_number("click twelve"), 12)
+        self.assertEqual(parse_click_number("click twenty three"), 23)
+        self.assertEqual(parse_click_number("number seven"), 7)
+        self.assertIsNone(parse_click_number("click 0"))
+        self.assertIsNone(parse_click_number("click submit"))
+        self.assertEqual(parse_click_element("click submit"), "submit")
+        self.assertEqual(parse_click_element("click sign in"), "sign in")
+        self.assertIsNone(parse_click_element("click"))
+        self.assertIsNone(parse_click_element("click here"))
+        self.assertIsNone(parse_click_element("click twelve"))
+        self.assertIsNone(parse_click_element("click left"))
+
+    def test_router_routes_show_numbers_and_click_targets(self):
+        from pilot_voice import load_commands
+        table, _, errors = load_commands(_ROOT / "commands.json")
+        self.assertEqual(errors, [])
+        router = Router(table)
+        self.assertEqual(router.route("show numbers").command.builtin, "show_numbers")
+        self.assertEqual(router.route("hide numbers").command.builtin, "hide_numbers")
+        self.assertEqual(router.route("right click").command.action.get("mouse"), "right")
+        num_res = router.route("click twelve")
+        self.assertEqual(num_res.command.builtin, "click_number")
+        self.assertEqual(num_res.command.action["arg"], 12)
+        el_res = router.route("click submit")
+        self.assertEqual(el_res.command.builtin, "click_element")
+        self.assertEqual(el_res.command.action["arg"], "submit")
 
 
 if __name__ == "__main__":

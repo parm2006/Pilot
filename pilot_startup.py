@@ -79,6 +79,11 @@ def wake_enabled():
     return wake_registered_command() is not None
 
 
+def wake_running():
+    with session_lock(WAKE_LOCK, timeout_ms=0) as free:
+        return not free
+
+
 def _signal_wake_stop():
     handle = kernel.OpenEventW(0x0002, False, WAKE_STOP_EVENT)  # EVENT_MODIFY_STATE
     if not handle:
@@ -99,9 +104,8 @@ def _write_run_value(command_line):
 def stop_wake_listener(timeout_ms=2500):
     if not _signal_wake_stop():
         return False
-    with session_lock(WAKE_LOCK, timeout_ms=timeout_ms):
-        pass
-    return True
+    with session_lock(WAKE_LOCK, timeout_ms=timeout_ms) as acquired:
+        return bool(acquired)
 
 
 def disable_wake():
@@ -110,7 +114,7 @@ def disable_wake():
             winreg.DeleteValue(key, RUN_VALUE)
     except FileNotFoundError:
         pass
-    stop_wake_listener(timeout_ms=1000)
+    stop_wake_listener(timeout_ms=3000)
 
 
 def configure_wake(enabled):
@@ -133,12 +137,16 @@ def configure_wake(enabled):
         first_line = next((line.strip() for line in detail.splitlines() if line.strip()), detail)
         raise RuntimeError(f"Could not start the wake listener: {first_line}")
     previous_command = wake_registered_command()
+    running = wake_running()
     _write_run_value(startup_command)
-    if previous_command is not None and _signal_wake_stop():
-        with session_lock(WAKE_LOCK, timeout_ms=2000):
+    if previous_command == startup_command and running:
+        return
+    if (previous_command is not None or running) and _signal_wake_stop():
+        with session_lock(WAKE_LOCK, timeout_ms=4000):
             pass
     try:
-        subprocess.Popen([*command, "-Registered"], creationflags=subprocess.CREATE_NO_WINDOW,
+        flags = subprocess.CREATE_NO_WINDOW | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        subprocess.Popen([*command, "-Registered"], creationflags=flags, close_fds=True,
                          stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     except OSError:
         if previous_command is None:

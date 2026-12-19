@@ -26,7 +26,7 @@ jobs:
           }
           uv run --locked python -m unittest discover -s old -p 'test_*.py' -v
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          uv run --locked python -m py_compile pilot.py pilot_app.py pilot_apps.py pilot_dictation.py pilot_paths.py pilot_setup.py pilot_snap.py pilot_startup.py pilot_voice.py
+          uv run --locked python -m py_compile pilot.py pilot_app.py pilot_apps.py pilot_dictation.py pilot_ir.py pilot_paths.py pilot_ring.py pilot_setup.py pilot_snap.py pilot_startup.py pilot_voice.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $tokens = $errors = $null
           [System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path pilot_listener.ps1), [ref]$tokens, [ref]$errors) | Out-Null

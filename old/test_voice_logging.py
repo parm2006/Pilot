@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from pilot_voice import (Actuator, Router, VoiceEngine, VoiceSystem,
-                         compile_command, load_commands, parse_combo)
+                         compile_command, load_commands, parse_combo, parse_press_key)
 
 
 class VoiceLoggingTests(unittest.TestCase):
@@ -85,21 +85,33 @@ class VoiceLoggingTests(unittest.TestCase):
             "center cursor": "recenter",
             "recalibrate": "recal",
             "calibrate clicks": "wink",
-            "switch cursor mode": "control",
             "change tracking input": "input",
             "pause pilot": "pause_pilot",
+            "pause cursor": "pause_pilot",
             "resume pilot": "resume_pilot",
+            "start pilot": "resume_pilot",
+            "resume cursor": "resume_pilot",
+            "unpause": "resume_pilot",
+            "wake pilot": "resume_pilot",
             "pause listener": "pause_listener",
             "resume listener": "resume_listener",
-            "stop": "stop_all",
+            "stop listener": "pause_listener",
             "stop pilot": "stop_all",
-            "stop listener": "stop_all",
             "quit pilot": "stop_all",
+            "hold click": "mouse_down",
+            "drop click": "mouse_up",
+            "swap eyes": "swap_eyes",
         }.items():
             with self.subTest(phrase=phrase):
                 result = Router(table).route(phrase)
                 self.assertEqual(actuator.do(result.command), action)
                 actuator.pg.hotkey.assert_not_called()
+
+        for phrase, expected_keys in (("back", ["alt", "left"]), ("forward", ["alt", "right"])):
+            with self.subTest(phrase=phrase):
+                result = Router(table).route(phrase)
+                self.assertIsNotNone(result)
+                self.assertEqual(result.command.keys, [expected_keys])
 
     def test_control_plus_every_letter_and_spoken_letter_names(self):
         for letter in "abcdefghijklmnopqrstuvwxyz":
@@ -107,13 +119,85 @@ class VoiceLoggingTests(unittest.TestCase):
         for phrase, letter in {"control see": "c", "control vee": "v", "ctrl double you": "w"}.items():
             self.assertEqual(parse_combo(phrase), ["ctrl", letter])
 
+    def test_multi_modifier_combos_up_to_five_keys_in_any_order(self):
+        cases = {
+            "control shift t": ["ctrl", "shift", "t"],
+            "windows shift s": ["win", "shift", "s"],
+            "alt shift double you": ["alt", "shift", "w"],
+            "control shift alt windows c": ["ctrl", "shift", "alt", "win", "c"],
+            "shift alt windows control see": ["shift", "alt", "win", "ctrl", "c"],
+            "option control shift ex": ["alt", "ctrl", "shift", "x"],
+        }
+        for phrase, expected in cases.items():
+            with self.subTest(phrase=phrase):
+                self.assertEqual(parse_combo(phrase), expected)
+                resolved = Router({}).route(phrase)
+                self.assertIsNotNone(resolved)
+                self.assertEqual(resolved.how, "combo")
+                pg = Mock()
+                Actuator(pg).do(resolved.command)
+                pg.hotkey.assert_called_once_with(*expected, interval=0.0)
+
     def test_complicated_shortcuts_are_rejected_without_fuzzy_matching(self):
         router = Router({})
         router.fuzzy = Mock()
-        for phrase in ("control shift t", "control alt delete", "control one", "control page up", "alt tab"):
+        for phrase in (
+            "control control c", "control ctrl v", "control shift",
+            "control alt delete", "control boguskey", "press nonexistentkey",
+        ):
             self.assertIsNone(parse_combo(phrase))
+            self.assertIsNone(parse_press_key(phrase))
             self.assertIsNone(router.route(phrase))
         router.fuzzy.assert_not_called()
+
+    def test_full_keyboard_keys_press_and_non_letter_combos(self):
+        table, _, errors = load_commands(Path(__file__).resolve().parents[1] / "commands.json")
+        self.assertEqual(errors, [])
+        router = Router(table)
+        # Vosk two-word splits for backspace / backslash + full punctuation & function keys
+        for phrase, expected_key in {
+            "backspace": ["backspace"],
+            "back space": ["backspace"],
+            "backslash": ["\\"],
+            "back slash": ["\\"],
+            "slash": ["/"],
+            "caps lock": ["capslock"],
+            "num lock": ["numlock"],
+            "scroll lock": ["scrolllock"],
+            "print screen": ["printscreen"],
+            "insert": ["insert"],
+            "f one": ["f1"],
+            "f twelve": ["f12"],
+            "press a": ["a"],
+            "press seven": ["7"],
+            "press back slash": ["\\"],
+            "press back space": ["backspace"],
+            "press f five": ["f5"],
+            "press shift": ["shift"],
+            "control back slash": ["ctrl", "\\"],
+            "control back space": ["ctrl", "backspace"],
+            "alt f four": ["alt", "f4"],
+            "windows one": ["win", "1"],
+            "control shift enter": ["ctrl", "shift", "enter"],
+        }.items():
+            with self.subTest(phrase=phrase):
+                res = router.route(phrase)
+                self.assertIsNotNone(res)
+                self.assertEqual(res.command.keys, [expected_key])
+
+        # Shifted symbols resolve to literal Unicode text actions
+        for phrase, ch in {
+            "tilde": "~", "exclamation mark": "!", "at sign": "@", "hashtag": "#",
+            "dollar sign": "$", "percent sign": "%", "caret": "^", "ampersand": "&",
+            "asterisk": "*", "open paren": "(", "close paren": ")", "underscore": "_",
+            "plus sign": "+", "open brace": "{", "close brace": "}", "pipe": "|",
+            "colon": ":", "double quote": "\"", "less than": "<", "greater than": ">",
+            "question mark": "?",
+        }.items():
+            with self.subTest(symbol=phrase):
+                res = router.route(phrase)
+                self.assertIsNotNone(res)
+                self.assertEqual(res.command.action.get("text"), ch)
 
     def test_control_c_runs_without_a_free_transcription_or_ollama(self):
         self.utterance("control see")
@@ -230,6 +314,73 @@ class VoiceLoggingTests(unittest.TestCase):
             popen.assert_called_with(["notepad.exe"])
             act.do(compile_command("open2", {"run": "app.exe", "args": ["a b", "c"]}))
             popen.assert_called_with(["app.exe", "a b", "c"])
+
+    def test_wrapper_stripping_and_inline_dictation_prefix(self):
+        from pilot_voice import strip_command_wrappers
+
+        table, _, errors = load_commands(Path(__file__).resolve().parents[1] / "commands.json")
+        self.assertEqual(errors, [])
+        router = Router(table)
+
+        self.assertEqual(strip_command_wrappers("hey pilot copy that please"), "copy that")
+        self.assertEqual(strip_command_wrappers("can you pause"), "pause")
+        self.assertEqual(router.route("pilot scroll down").command.action["scroll"], -3)
+        self.assertEqual(router.route("hey pilot copy that please").command.keys, [["ctrl", "c"]])
+        self.assertEqual(router.route("can you pause").command.builtin, "pause_pilot")
+
+        eng = VoiceEngine(router, queue.Queue())
+        self.addCleanup(eng.stop)
+        trig = eng._inline_dictation_prefix("hey pilot dictate hello world")
+        self.assertEqual(trig, "dictate")
+        self.assertEqual(eng._strip_trigger_prefix("hey pilot dictate hello world", trig), "hello world")
+
+    def test_flexible_scroll_memory_volume_zoom_and_repeat(self):
+        table, _, errors = load_commands(Path(__file__).resolve().parents[1] / "commands.json")
+        self.assertEqual(errors, [])
+        router = Router(table)
+
+        # Exact user scenario: 2x compounding scroll memory capped at 30
+        self.assertEqual(router.route("scroll down").command.action["scroll"], -3)
+        self.assertEqual(router.route("pilot scroll some more").command.action["scroll"], -6)
+        self.assertEqual(router.route("scroll some more").command.action["scroll"], -12)
+        self.assertEqual(router.route("some more").command.action["scroll"], -24)
+        self.assertEqual(router.route("some more").command.action["scroll"], -30)
+
+        # Up little -> doubles to +2; reverse flips direction; explicit number; all the way down
+        self.assertEqual(router.route("scroll up a little").command.action["scroll"], 1)
+        self.assertEqual(router.route("pilot scroll some more").command.action["scroll"], 2)
+        self.assertEqual(router.route("scroll the other way").command.action["scroll"], -3)
+        self.assertEqual(router.route("scroll down 7").command.action["scroll"], -7)
+        self.assertEqual(router.route("scroll all the way down").command.keys, [["ctrl", "end"]])
+
+        # Stale scroll memory expires after 20s
+        axis, amt, ts = router._last_scroll
+        router._last_scroll = (axis, amt, ts - 25.0)
+        self.assertIsNone(router.route("some more"))
+
+        # Volume & zoom intents
+        v1 = router.route("turn the volume up a little")
+        self.assertEqual((v1.command.keys, v1.command.action["repeat"]), ([["volumeup"]], 2))
+        v2 = router.route("volume up more")
+        self.assertEqual((v2.command.keys, v2.command.action["repeat"]), ([["volumeup"]], 4))
+        self.assertEqual(router.route("make it louder").command.keys, [["volumeup"]])
+        z1 = router.route("zoom in a lot")
+        self.assertEqual((z1.command.keys, z1.command.action["repeat"]), ([["ctrl", "="]], 3))
+        z2 = router.route("zoom out 3")
+        self.assertEqual((z2.command.keys, z2.command.action["repeat"]), ([["ctrl", "-"]], 3))
+
+        # Repeated base commands & "do that again" (never replays destructive commands)
+        u = router.route("undo 3 times")
+        self.assertEqual((u.command.keys, u.command.action["repeat"]), ([["ctrl", "z"]], 3))
+        bs = router.route("backspace twice")
+        self.assertEqual((bs.command.keys, bs.command.action["repeat"]), ([["backspace"]], 2))
+        self.assertEqual(router.route("do that again").command.keys, [["backspace"]])
+        router.route("close window")
+        router.route("stop pilot")
+        self.assertEqual(router.route("do that again").command.keys, [["backspace"]])
+
+        # Long conversational speech never triggers intent commands
+        self.assertIsNone(router.route("I think we should scroll some more later when we finish reading"))
 
 
 if __name__ == "__main__":

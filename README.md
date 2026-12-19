@@ -19,29 +19,32 @@ The first launch asks for a primary click eye, pointer tracking mode, and voice
 preferences, then starts the screen-target and wink exercises. Setup is saved
 after both exercises finish. The default camera and microphone are used.
 
-On later launches, Pilot starts directly with the saved settings. Use **F7** to
-recenter, **F9** to recalibrate, or **F10** to close Pilot. Closing the Pilot
-window or saying **“stop,” “stop Pilot,”** or **“stop listener”** ends the
-desktop session. Say **“stop scrolling”** to stop only scrolling. During
-dictation, use **“stop Pilot”** or **“stop listener”** to end the session.
+On later launches, Pilot starts directly with the saved settings. Close both
+eyes for about 1.2 s (or press **F8**) to pause/resume cursor control, **F7**
+to recenter, **F9** to recalibrate, or **F10** to close Pilot. Closing the
+Pilot window or saying **“stop Pilot”** / **“quit Pilot”** ends the desktop
+session. Say **“stop listener”** / **“pause listener”** to mute voice commands
+only, or **“stop scrolling”** to stop only scrolling. During dictation, use
+**“stop Pilot”** / **“quit Pilot”** to end the session.
 
-**Start wake listener with Windows** is off by default. Enable it in setup or
-open **Pilot Wake Listener Settings** from the Start menu. The wake listener
-requires an installed English Windows Speech recognizer and a default
-microphone. It runs locally and only listens for **“Pilot,” “start Pilot,”**
-or **“start listener.”** It releases the microphone while Pilot is open and
-resumes after the desktop session ends. Turn off the setting to stop the wake
-listener itself. When the setting is off, open Pilot from the Start menu to
-start the desktop session and its voice commands.
+The background wake listener is enabled automatically during setup and on each
+desktop launch (and registered at Windows login). It requires an installed
+English Windows Speech recognizer (`en-US` via Windows PowerShell 5.1
+`System.Speech`) and a default microphone. It runs locally and listens for
+**“Hey Pilot,” “start Pilot,” “wake Pilot,”** or **“open Pilot”** (bare
+**“Pilot”** is ignored to reduce false triggers). It releases the microphone
+while Pilot is open and resumes after the desktop session ends. Uninstall runs
+`Pilot.exe --disable-wake` to remove the startup entry and stop the listener;
+`Pilot.exe --stop-wake` stops the running listener without unregistering it.
 
 From a source checkout, run `uv run pilot_app.py` to open the same desktop app.
 The desktop launcher saves preferences and launch flags in
-`%LOCALAPPDATA%\Pilot\setup.json` on Windows. To adjust the wake listener later,
-open **Pilot Wake Listener Settings** from the Start menu (or run
-`Pilot.exe --wake-settings`). To re-run or reset first-run setup preferences,
-edit or delete `%LOCALAPPDATA%\Pilot\setup.json` and relaunch Pilot.
-First use can download the tracking and voice command models. Whisper dictation
-uses a separate locally cached model.
+`%LOCALAPPDATA%\Pilot\setup.json` on Windows. Running `Pilot.exe --sync-wake`
+(or the legacy `--wake-settings` alias) re-registers and starts the wake
+listener. To re-run or reset first-run setup preferences, edit or delete
+`%LOCALAPPDATA%\Pilot\setup.json` and relaunch Pilot. First use downloads the
+tracking and speech models (Moonshine base INT8 + Silero VAD via `sherpa-onnx`
+by default, with Vosk/Whisper fallback on Windows x64).
 
 The Windows installer workflow builds a downloadable artifact when run manually.
 A version tag that matches `pyproject.toml` publishes the installer to GitHub Releases.

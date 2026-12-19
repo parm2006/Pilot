@@ -3,15 +3,17 @@
 from contextlib import contextmanager
 from dataclasses import replace
 import json
-import os
 from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
+import threading
+import time
 import tkinter as tk
 from tkinter import messagebox
+import traceback
 
-from pilot_paths import APP_DIR, migrate_settings
-from pilot_setup import Preferences, show_setup
+from pilot_paths import APP_DIR, migrate_settings, session_log
+from pilot_setup import Preferences, apply_window_icon, show_setup
 from pilot_startup import (
     DESKTOP_LOCK,
     configure_wake,
@@ -20,6 +22,7 @@ from pilot_startup import (
     wait_for_wake_microphone,
     wake_enabled,
     wake_registered_command,
+    wake_running,
     wake_startup_command,
 )
 
@@ -29,6 +32,7 @@ SETUP_PATH = APP_DIR / "setup.json"
 @contextmanager
 def hidden_tk_parent():
     root = tk.Tk()
+    apply_window_icon(root)
     root.withdraw()
     try:
         yield root
@@ -58,31 +62,63 @@ def save_preferences(preferences):
         temporary_path.unlink(missing_ok=True)
 
 
+def _enable_dpi_awareness():
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        user32 = ctypes.windll.user32
+        if hasattr(user32, "SetProcessDpiAwarenessContext"):
+            user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))  # PER_MONITOR_AWARE_V2
+        elif hasattr(user32, "SetProcessDPIAware"):
+            user32.SetProcessDPIAware()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def main():
-    stdout, stderr = sys.stdout, sys.stderr
+    t0 = time.perf_counter()
+    _enable_dpi_awareness()
     argv = sys.argv[1:]
     silent = argv in (["--disable-wake"], ["--stop-wake"], ["--sync-wake"])
     try:
-        with open(os.devnull, "w", encoding="utf-8") as quiet:
-            sys.stdout = stdout or quiet
-            sys.stderr = stderr or quiet
+        with session_log(f"pilot_app argv={argv}"):
             try:
                 migrate_settings()
                 if argv == ["--disable-wake"]:
                     change_wake_setting(False)
                 elif argv == ["--stop-wake"]:
                     stop_wake_listener()
-                elif argv == ["--sync-wake"]:
+                elif argv in (["--sync-wake"], ["--wake-settings"]):
                     sync_wake_listener()
-                elif argv == ["--wake-settings"]:
-                    show_wake_settings()
                 else:
                     with session_lock(DESKTOP_LOCK, timeout_ms=250) as acquired:
                         if acquired:
-                            wait_for_wake_microphone()
-                            launch_desktop(start_paused="--start-paused" in argv)
-            finally:
-                sys.stdout, sys.stderr = stdout, stderr
+                            print(f"[startup] lock_acquired in {(time.perf_counter() - t0) * 1000:.0f}ms", flush=True)
+                            from pilot_ring import CursorRing
+
+                            ring = CursorRing()
+                            ring.start()
+                            try:
+                                t_mic = time.perf_counter()
+                                wait_for_wake_microphone()
+                                print(f"[startup] wake_mic_wait took {(time.perf_counter() - t_mic) * 1000:.0f}ms", flush=True)
+                                launch_desktop(
+                                    start_paused="--start-paused" in argv,
+                                    show_preview="--no-preview" not in argv,
+                                    startup_ring=ring,
+                                )
+                            finally:
+                                ring.stop(ok=False)
+                        else:
+                            print("[app] Pilot desktop already open; exiting")
+            except SystemExit as error:
+                if error.code not in (None, 0):
+                    print(f"[app] SystemExit: {error}")
+                raise
+            except Exception:
+                print(traceback.format_exc(), flush=True)
+                raise
     except SystemExit as error:
         if error.code in (None, 0) or silent:
             return
@@ -102,22 +138,8 @@ def change_wake_setting(enabled):
         save_preferences(replace(saved, startup_listener=enabled))
 
 
-def show_wake_settings():
-    state = "on" if wake_enabled() else "off"
-    with hidden_tk_parent() as parent:
-        enabled = messagebox.askyesnocancel(
-            "Pilot Wake Listener",
-            f"Starting the wake listener with Windows is currently {state}.\n\n"
-            "Start it automatically when you log into Windows?\n"
-            "Say “Pilot” to open the app while it’s listening.",
-            parent=parent,
-        )
-    if enabled is not None:
-        change_wake_setting(enabled)
-
-
 def refresh_wake_registration():
-    if wake_registered_command() == wake_startup_command():
+    if wake_registered_command() == wake_startup_command() and wake_running():
         return
     try:
         configure_wake(True)
@@ -127,27 +149,40 @@ def refresh_wake_registration():
 
 
 def sync_wake_listener():
-    saved = read_preferences()
-    should_enable = (saved.startup_listener if saved is not None else False) or wake_enabled()
-    if should_enable:
-        try:
-            configure_wake(True)
-        except (OSError, RuntimeError):
-            pass
+    try:
+        configure_wake(True)
+    except (OSError, RuntimeError):
+        pass
 
 
-def launch_desktop(*, start_paused=False):
+def launch_desktop(*, start_paused=False, show_preview=True, startup_ring=None):
     session_flags = ["--start-paused"] if start_paused else []
+    if not show_preview:
+        session_flags.append("--no-preview")
     saved = read_preferences()
     if saved is not None:
-        if saved.startup_listener:
-            refresh_wake_registration()
-        from pilot import parse_args, run
+        threading.Thread(target=refresh_wake_registration, daemon=True, name="wake-refresh").start()
+        owns_ring = startup_ring is None
+        ring = startup_ring
+        if owns_ring:
+            from pilot_ring import CursorRing
 
-        run(parse_args([*saved.launch_flags(), *session_flags]))
+            ring = CursorRing()
+            ring.start()
+        try:
+            t_imp = time.perf_counter()
+            from pilot import parse_args, run
+            print(f"[startup] import pilot took {(time.perf_counter() - t_imp) * 1000:.0f}ms", flush=True)
+
+            run(parse_args([*saved.launch_flags(), *session_flags]), startup_ring=ring)
+        finally:
+            if owns_ring and ring is not None:
+                ring.stop(ok=False)
         return
 
-    preferences = Preferences(startup_listener=wake_enabled())
+    if startup_ring is not None:
+        startup_ring.stop(ok=False)
+    preferences = Preferences(startup_listener=True)
     error_message = ""
     while True:
         preferences = show_setup(preferences, error_message)

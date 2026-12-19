@@ -1,6 +1,7 @@
 """Pilot's desktop setup wizard. Devices stay idle until calibration starts."""
 
 from dataclasses import dataclass
+from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 
@@ -13,7 +14,7 @@ class Preferences:
     tracking: str = "head"
     voice: bool = True
     palm_mute: bool = True
-    startup_listener: bool = False
+    startup_listener: bool = True
 
     def __post_init__(self):
         if self.primary_eye not in ("left", "right") or self.tracking not in ("head", "eyes", "hybrid"):
@@ -46,7 +47,7 @@ TRACKING_LABELS = {"head": "Head", "eyes": "Eyes", "hybrid": "Combined"}
 def format_summary(preferences):
     summary = f"{preferences.primary_eye.title()} wink  ·  {TRACKING_LABELS[preferences.tracking]} tracking"
     summary += "  ·  Voice on" if preferences.voice else "  ·  Voice off"
-    summary += "  ·  Wake on" if preferences.startup_listener else "  ·  Wake off"
+    summary += "  ·  Wake always on"
     return summary
 
 
@@ -60,10 +61,11 @@ class SetupWizard:
         self.tracking = tk.StringVar(root, preferences.tracking)
         self.voice = tk.BooleanVar(root, preferences.voice)
         self.palm = tk.BooleanVar(root, preferences.palm_mute)
-        self.startup = tk.BooleanVar(root, preferences.startup_listener)
+        self.startup = tk.BooleanVar(root, True)
         self.images = []
 
         root.title("Pilot Setup")
+        apply_window_icon(root)
         root.configure(background=BG)
         root.resizable(False, False)
         root.bind("<Escape>", lambda _event: root.destroy())
@@ -123,10 +125,21 @@ class SetupWizard:
         return self.artwork(38, 22, PANEL, paint)
 
     def brand_mark(self):
+        # Normalized cursor-plane facets scaled inside the 34x34 circular badge.
+        def tx(x, y, s):
+            return ((8.0 + (x - 67.78) * 18.0 / 408.0) * s, (7.0 + (y - 52.05) * 18.0 / 408.0) * s)
+
+        lit = [(67.78, 52.05), (377.47, 176.39), (278.5, 224.44), (343.31, 296.4),
+               (444.22, 327.66), (379.37, 369.03), (378.64, 404.49)]
+        shade = [(67.78, 52.05), (378.64, 404.49), (343.37, 400.78), (294.23, 459.95),
+                 (275.81, 355.93), (212.51, 282.65), (152.48, 374.84)]
+
         def paint(draw, scale):
             draw.ellipse((1 * scale, 1 * scale, 33 * scale, 33 * scale), fill="#253D36")
-            points = [(x * scale, y * scale) for x, y in ((10, 21), (22, 9), (19, 17), (24, 19), (11, 25))]
-            draw.polygon(points, fill=ACCENT)
+            draw.polygon([tx(x, y, scale) for x, y in shade], fill="#248B71")
+            draw.polygon([tx(x, y, scale) for x, y in lit], fill=ACCENT)
+            draw.line([tx(67.78, 52.05, scale), tx(378.64, 404.49, scale)],
+                      fill="#F2FFF9", width=max(1, round(0.8 * scale)))
         return self.artwork(34, 34, BG, paint)
 
     def configure_style(self):
@@ -233,14 +246,14 @@ class SetupWizard:
             button.bind("<Return>", lambda _event, control=button: control.invoke())
 
     def listening(self, body):
-        self.title(body, "Voice and startup", "Choose when Pilot can listen.")
+        self.title(body, "Voice and hands-free", "Choose when Pilot listens while open.")
         self.setting(body, "Voice commands", "Use the default microphone while Pilot is open.",
                      self.voice, command=self.update_palm)
         self.palm_toggle = self.setting(body, "Mute with an open palm",
                                         "Face your palm toward the camera and spread your fingers.", self.palm)
         self.update_palm()
-        self.setting(body, "Start wake listener with Windows",
-                     "Say “Pilot” to open the app after logging into Windows.", self.startup)
+        self.label(body, "Permanent wake listener is always on — say “Hey Pilot” anytime to open the app.",
+                   10, MUTED).pack(fill="x", pady=(6, 0))
 
     def setting(self, body, title, note, variable, command=None):
         card = tk.Frame(body, bg=PANEL, padx=6, pady=4)
@@ -265,7 +278,7 @@ class SetupWizard:
         self.label(panel, "2   Practice each wink", 11, weight="bold", bg=PANEL).pack(fill="x")
         self.label(panel, "Keep both eyes open, then close one eye at a time.",
                    10, MUTED, bg=PANEL).pack(fill="x", pady=(3, 0))
-        self.label(body, "Esc cancels calibration. After setup, F7 recenters and F9 recalibrates.",
+        self.label(body, "After setup, close both eyes 1.2s to pause/resume, or say 'center cursor' / 'recalibrate'.",
                    10, MUTED).pack(fill="x", pady=(11, 0))
         if self.error:
             brief = self.error.splitlines()[0][:140]
@@ -288,6 +301,24 @@ class SetupWizard:
         self.result = Preferences(self.eye.get(), self.tracking.get(), self.voice.get(),
                                   self.palm.get(), self.startup.get())
         self.root.destroy()
+
+
+def icon_path():
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "pilot.ico", here / "packaging" / "pilot.ico"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def apply_window_icon(window):
+    path = icon_path()
+    if path is None:
+        return
+    try:
+        window.iconbitmap(default=str(path))
+    except tk.TclError:
+        pass
 
 
 def show_setup(preferences, error=""):
