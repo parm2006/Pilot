@@ -209,6 +209,107 @@ class IRNightVisionTests(unittest.TestCase):
         cam.release()
         self.assertTrue(rgb2.released)
 
+    def test_auto_camera_returns_to_rgb_when_normal_light_returns(self):
+        class _FakeCam:
+            def __init__(self, val, name="cam", flooded=False):
+                self.val = val
+                self.name = name
+                self.flooded = flooded
+                self.released = False
+
+            def isOpened(self):
+                return not self.released
+
+            def read(self):
+                return True, np.full((32, 32, 3), self.val, dtype=np.uint8)
+
+            def release(self):
+                self.released = True
+
+        # 1. RGB -> IR in dark room, brief light spike ignored, sustained normal light switches back
+        lux = [3.0]
+        rgb1 = _FakeCam(6, "RGB1")
+        rgb2 = _FakeCam(140, "RGB2")
+        ir1 = _FakeCam(120, "Surface IR", flooded=False)
+        cam = AutoCamera(rgb1, lambda: rgb2, lambda: ir1, lux_reader=lambda: lux[0])
+
+        t = 0.0
+        switched_ir = False
+        for _ in range(15):
+            cam.read()
+            t += 0.1
+            if cam.notify(t, False):
+                switched_ir = True
+                break
+        self.assertTrue(switched_ir)
+        self.assertTrue(cam.is_ir)
+        self.assertTrue(rgb1.released)
+
+        # Past cooldown (3.0s)
+        t += 3.5
+        self.assertFalse(cam.notify(t, True))
+
+        # Brief light spike (< BRIGHT_HOLD) then back to dark -> stays in IR
+        lux[0] = 120.0
+        for _ in range(10):  # 1.0s < 2.0s BRIGHT_HOLD
+            t += 0.1
+            self.assertFalse(cam.notify(t, True))
+        lux[0] = 5.0
+        t += 0.2
+        self.assertFalse(cam.notify(t, True))
+        self.assertTrue(cam.is_ir)
+
+        # Sustained normal room light (>= BRIGHT_HOLD) with flooded=False -> switches back to RGB
+        lux[0] = 110.0
+        switched_rgb = False
+        for _ in range(30):
+            t += 0.1
+            if cam.notify(t, True):
+                switched_rgb = True
+                break
+        self.assertTrue(switched_rgb)
+        self.assertFalse(cam.is_ir)
+        self.assertTrue(ir1.released)
+        self.assertEqual(cam._switch.last_rgb_reason, "")  # reset after switch
+        cam.release()
+        self.assertTrue(rgb2.released)
+
+        # 2. Hysteresis on NightVisionSwitch: entry_lux=25 -> thr=45 (40 stays IR, 50 switches)
+        sw = NightVisionSwitch()
+        sw.reset(0.0, entry_lux=25.0)
+        for step in range(40, 70):  # t = 4.0..6.9s
+            self.assertFalse(sw.want_rgb(step * 0.1, False, ambient_lux=40.0))
+        self.assertFalse(sw.want_rgb(7.0, False, ambient_lux=50.0))
+        self.assertFalse(sw.want_rgb(8.5, False, ambient_lux=50.0))
+        self.assertTrue(sw.want_rgb(9.1, False, ambient_lux=50.0))
+        self.assertEqual(sw.last_rgb_reason, "normal_light")
+
+        # 3. Graceful lux_reader=None (no ALS hardware): no crash, still falls back on sunlight flood
+        rgb3 = _FakeCam(6, "RGB3")
+        rgb4 = _FakeCam(140, "RGB4")
+        ir2 = _FakeCam(120, "IR2", flooded=False)
+        cam_no_als = AutoCamera(rgb3, lambda: rgb4, lambda: ir2, lux_reader=lambda: None)
+        t = 0.0
+        for _ in range(15):
+            cam_no_als.read()
+            t += 0.1
+            if cam_no_als.notify(t, False):
+                break
+        self.assertTrue(cam_no_als.is_ir)
+        for _ in range(40):
+            t += 0.1
+            self.assertFalse(cam_no_als.notify(t, True))
+        ir2.flooded = True
+        flooded_back = False
+        for _ in range(40):
+            t += 0.1
+            if cam_no_als.notify(t, True):
+                flooded_back = True
+                break
+        self.assertTrue(flooded_back)
+        self.assertFalse(cam_no_als.is_ir)
+        cam_no_als.release()
+
     def test_preview_render_fits_square_ir_frame_without_resizing_window(self):
         prev = object.__new__(pilot.Preview)
         prev.width, prev.height = 480, 360

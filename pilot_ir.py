@@ -256,6 +256,28 @@ if sys.platform == "win32":
     _VIDEOPROC_AUTO = 0x1
     _VIDEOPROC_MANUAL = 0x2
 
+    _CLSID_SensorManager = _GUID("77a1c827-fcd2-4689-8915-9d613cc5fa3e")
+    _IID_ISensorManager = _GUID("bd77db67-45a8-42dc-8d00-6dcf15f8377a")
+    _SENSOR_TYPE_AMBIENT_LIGHT = _GUID("97f115c8-599a-4153-8894-d2d12899918a")
+    _PKEY_LIGHT_LEVEL_LUX_FMTID = _GUID("e4c77ce2-dcb7-46e9-8439-4fec548833a6")
+
+    class _PROPERTYKEY(ctypes.Structure):
+        _fields_ = [("fmtid", _GUID), ("pid", wintypes.DWORD)]
+
+    class _PROPVARIANT(ctypes.Structure):
+        _fields_ = [
+            ("vt", wintypes.USHORT),
+            ("r1", wintypes.WORD),
+            ("r2", wintypes.WORD),
+            ("r3", wintypes.WORD),
+            ("val", ctypes.c_uint64),
+            ("pad", ctypes.c_uint64),
+        ]
+
+    _PKEY_LIGHT_LEVEL_LUX = _PROPERTYKEY(_PKEY_LIGHT_LEVEL_LUX_FMTID, 2)
+    _VT_R4 = 4
+    _VT_R8 = 5
+
     def _vtbl(ptr, slot: int, restype, *argpairs):
         vt = ctypes.cast(ptr, ctypes.POINTER(ctypes.c_void_p))[0]
         fn_addr = ctypes.cast(vt, ctypes.POINTER(ctypes.c_void_p))[slot]
@@ -673,6 +695,97 @@ class IRCamera:
                 ole32.CoUninitialize()
 
 
+class AmbientLightSensor:
+    """Non-blocking background reader for the Windows Ambient Light Sensor (ISensorManager).
+
+    Lets AutoCamera detect when normal indoor lighting returns while active IR is running,
+    without interrupting or probing the webcam. Gracefully stays at None on machines without
+    ALS hardware or on non-Windows platforms.
+    """
+
+    def __init__(self, poll_interval: float = 0.5):
+        self.poll_interval = max(0.1, float(poll_interval))
+        self.lux: Optional[float] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if sys.platform != "win32":
+            return
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, daemon=True, name="ambient-light")
+        self._thread.start()
+
+    def read_lux(self) -> Optional[float]:
+        return self.lux
+
+    def close(self) -> None:
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=1.5)
+        self._thread = None
+
+    def _run(self) -> None:
+        ole32 = ctypes.WinDLL("ole32")
+        co_hr = ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
+        mgr = ctypes.c_void_p()
+        coll = ctypes.c_void_p()
+        sensor = ctypes.c_void_p()
+        try:
+            hr = ole32.CoCreateInstance(
+                ctypes.byref(_CLSID_SensorManager), None, 1,
+                ctypes.byref(_IID_ISensorManager), ctypes.byref(mgr),
+            )
+            if hr < 0 or not mgr:
+                return
+            hr = _vtbl(
+                mgr, 4, ctypes.c_long,
+                (ctypes.POINTER(_GUID), ctypes.byref(_SENSOR_TYPE_AMBIENT_LIGHT)),
+                (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(coll)),
+            )
+            if hr < 0 or not coll:
+                return
+            cnt = wintypes.ULONG(0)
+            if _vtbl(coll, 4, ctypes.c_long, (ctypes.POINTER(wintypes.ULONG), ctypes.byref(cnt))) < 0 or cnt.value == 0:
+                return
+            hr = _vtbl(coll, 3, ctypes.c_long, (wintypes.ULONG, 0), (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(sensor)))
+            if hr < 0 or not sensor:
+                return
+
+            while not self._stop.is_set():
+                report = ctypes.c_void_p()
+                hr = _vtbl(sensor, 13, ctypes.c_long, (ctypes.POINTER(ctypes.c_void_p), ctypes.byref(report)))
+                if hr >= 0 and report:
+                    try:
+                        pv = _PROPVARIANT()
+                        hr2 = _vtbl(
+                            report, 4, ctypes.c_long,
+                            (ctypes.POINTER(_PROPERTYKEY), ctypes.byref(_PKEY_LIGHT_LEVEL_LUX)),
+                            (ctypes.POINTER(_PROPVARIANT), ctypes.byref(pv)),
+                        )
+                        if hr2 >= 0:
+                            val: Optional[float] = None
+                            if pv.vt == _VT_R4:
+                                val = float(ctypes.c_float.from_buffer_copy(ctypes.c_uint32(pv.val & 0xFFFFFFFF)).value)
+                            elif pv.vt == _VT_R8:
+                                val = float(ctypes.c_double.from_buffer_copy(ctypes.c_uint64(pv.val)).value)
+                            if val is not None and np.isfinite(val) and val >= 0.0:
+                                self.lux = val
+                    finally:
+                        _com_release(report)
+                self._stop.wait(self.poll_interval)
+        except Exception:  # noqa: BLE001
+            pass
+        finally:
+            _com_release(sensor)
+            _com_release(coll)
+            _com_release(mgr)
+            if co_hr >= 0:
+                ole32.CoUninitialize()
+
+
 class NightVisionSwitch:
     """Decides when to switch between RGB and IR cameras without thrashing."""
 
@@ -683,6 +796,9 @@ class NightVisionSwitch:
     DIM_LOSS_HOLD = 1.2
     MIN_DIM_FRAMES = 8
     FLOOD_HOLD = 2.5        # direct sunlight saturating IR -> switch back to RGB
+    BRIGHT_LUX = 35.0       # normal indoor light -> switch back to RGB
+    BRIGHT_LUX_DELTA = 20.0 # hysteresis above entry lux when entering IR in dim light
+    BRIGHT_HOLD = 2.0       # sustained normal light before switching back
     COOLDOWN_S = 3.0
 
     def __init__(self):
@@ -691,15 +807,24 @@ class NightVisionSwitch:
         self._dim_loss_since: Optional[float] = None
         self._dim_frames = 0
         self._flood_since: Optional[float] = None
+        self._bright_since: Optional[float] = None
+        self._ir_entry_lux: Optional[float] = None
+        self.last_rgb_reason: str = ""
         self._last_switch: float = -1e9
 
-    def reset(self, t: float):
+    def reset(self, t: float, *, entry_lux: Optional[float] = None):
         self._dark_since = None
         self._dark_frames = 0
         self._dim_loss_since = None
         self._dim_frames = 0
         self._flood_since = None
+        self._bright_since = None
+        self._ir_entry_lux = entry_lux
+        self.last_rgb_reason = ""
         self._last_switch = t
+
+    def set_ir_entry_lux(self, lux: float) -> None:
+        self._ir_entry_lux = float(lux)
 
     @staticmethod
     def _held(since: Optional[float], cond: bool, t: float) -> Optional[float]:
@@ -728,11 +853,25 @@ class NightVisionSwitch:
             return True
         return False
 
-    def want_rgb(self, t: float, ir_flooded: bool) -> bool:
+    def want_rgb(self, t: float, ir_flooded: bool, ambient_lux: Optional[float] = None) -> bool:
         if t - self._last_switch < self.COOLDOWN_S:
             return False
         self._flood_since = self._held(self._flood_since, ir_flooded, t)
-        return self._flood_since is not None and t - self._flood_since >= self.FLOOD_HOLD
+        if self._flood_since is not None and t - self._flood_since >= self.FLOOD_HOLD:
+            self.last_rgb_reason = "sunlight"
+            return True
+
+        lux_thr = (
+            max(self.BRIGHT_LUX, self._ir_entry_lux + self.BRIGHT_LUX_DELTA)
+            if self._ir_entry_lux is not None
+            else self.BRIGHT_LUX
+        )
+        is_bright = ambient_lux is not None and ambient_lux >= lux_thr
+        self._bright_since = self._held(self._bright_since, is_bright, t)
+        if self._bright_since is not None and t - self._bright_since >= self.BRIGHT_HOLD:
+            self.last_rgb_reason = "normal_light"
+            return True
+        return False
 
 
 class AutoCamera:
@@ -745,14 +884,39 @@ class AutoCamera:
         rgb_cam,
         rgb_open: Callable[[], object],
         ir_open: Callable[[], object],
+        lux_reader: Optional[Callable[[], Optional[float]]] = None,
     ):
         self._cam = rgb_cam
         self._rgb_open = rgb_open
         self._ir_open = ir_open
+        self._lux_reader = lux_reader
+        self._als: Optional[AmbientLightSensor] = None
         self.is_ir = False
         self.last_luma = 255.0
         self._switch = NightVisionSwitch()
         self._ir_blocked_until = -1e9
+
+    def _read_lux(self) -> Optional[float]:
+        if self._lux_reader is not None:
+            try:
+                return self._lux_reader()
+            except Exception:  # noqa: BLE001
+                return None
+        if self._als is not None:
+            return self._als.read_lux()
+        return None
+
+    def _start_als(self) -> None:
+        if self._lux_reader is not None:
+            return
+        if self._als is None:
+            self._als = AmbientLightSensor()
+        self._als.start()
+
+    def _stop_als(self) -> None:
+        if self._als is not None:
+            self._als.close()
+            self._als = None
 
     def isOpened(self) -> bool:
         return self._cam is not None and (not hasattr(self._cam, "isOpened") or bool(self._cam.isOpened()))
@@ -774,8 +938,15 @@ class AutoCamera:
                 return self._switch_to_ir(t)
         else:
             flooded = bool(getattr(self._cam, "flooded", False))
-            if self._switch.want_rgb(t, flooded):
-                return self._switch_to_rgb(t)
+            lux = self._read_lux()
+            if (
+                self._switch._ir_entry_lux is None
+                and lux is not None
+                and (t - self._switch._last_switch) < 1.5
+            ):
+                self._switch.set_ir_entry_lux(lux)
+            if self._switch.want_rgb(t, flooded, ambient_lux=lux):
+                return self._switch_to_rgb(t, reason=self._switch.last_rgb_reason, lux=lux)
         return False
 
     def _switch_to_ir(self, t: float) -> bool:
@@ -789,7 +960,8 @@ class AutoCamera:
         if ir is not None and (not hasattr(ir, "isOpened") or ir.isOpened()):
             self._cam = ir
             self.is_ir = True
-            self._switch.reset(t)
+            self._start_als()
+            self._switch.reset(t, entry_lux=self._read_lux())
             name = getattr(ir, "name", "IR camera")
             print(f"[IR] dark room (brightness {prev_luma:.0f}) - switched to {name}", flush=True)
             return True
@@ -809,7 +981,7 @@ class AutoCamera:
         self._switch.reset(t)
         return True
 
-    def _switch_to_rgb(self, t: float) -> bool:
+    def _switch_to_rgb(self, t: float, reason: str = "sunlight", lux: Optional[float] = None) -> bool:
         self._close_active()
         rgb = None
         try:
@@ -819,9 +991,13 @@ class AutoCamera:
         if rgb is not None and (not hasattr(rgb, "isOpened") or rgb.isOpened()):
             self._cam = rgb
             self.is_ir = False
+            self._stop_als()
             self.last_luma = 255.0
             self._switch.reset(t)
-            print("[IR] bright sunlight detected - switched back to RGB camera", flush=True)
+            if reason == "normal_light" and lux is not None:
+                print(f"[IR] normal room light detected ({lux:.0f} lux) - switched back to RGB camera", flush=True)
+            else:
+                print("[IR] bright sunlight detected - switched back to RGB camera", flush=True)
             return True
         # Fall back to IR if RGB reopen failed
         ir = None
@@ -838,7 +1014,9 @@ class AutoCamera:
             ir = None
         self._cam = ir
         self.is_ir = ok_ir
-        self._switch.reset(t)
+        if not ok_ir:
+            self._stop_als()
+        self._switch.reset(t, entry_lux=self._read_lux() if ok_ir else None)
         return True
 
     def _close_active(self):
@@ -850,5 +1028,6 @@ class AutoCamera:
             self._cam = None
 
     def release(self):
+        self._stop_als()
         self._close_active()
         self.is_ir = False
