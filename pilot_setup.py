@@ -5,7 +5,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import ttk
 
-from PIL import Image, ImageDraw, ImageTk
+from pilot_paths import icon_path, logo_path
 
 
 @dataclass(frozen=True)
@@ -97,6 +97,8 @@ class SetupWizard:
         return round(size * self.scale)
 
     def artwork(self, width, height, background, paint):
+        from PIL import Image, ImageDraw, ImageTk
+
         # Draw curves above display resolution, then average down to screen pixels.
         size = (self.pixels(width), self.pixels(height))
         samples = 4
@@ -125,21 +127,42 @@ class SetupWizard:
         return self.artwork(38, 22, PANEL, paint)
 
     def brand_mark(self):
-        # Normalized cursor-plane facets scaled inside the 34x34 circular badge.
-        def tx(x, y, s):
-            return ((8.0 + (x - 67.78) * 18.0 / 408.0) * s, (7.0 + (y - 52.05) * 18.0 / 408.0) * s)
+        from PIL import Image, ImageDraw, ImageTk
 
-        lit = [(67.78, 52.05), (377.47, 176.39), (278.5, 224.44), (343.31, 296.4),
-               (444.22, 327.66), (379.37, 369.03), (378.64, 404.49)]
-        shade = [(67.78, 52.05), (378.64, 404.49), (343.37, 400.78), (294.23, 459.95),
-                 (275.81, 355.93), (212.51, 282.65), (152.48, 374.84)]
+        logo_file = logo_path()
+        if logo_file is not None:
+            size = (self.pixels(34), self.pixels(34))
+            samples = 4
+            bitmap = Image.new("RGBA", tuple(length * samples for length in size), (16, 23, 25, 255))
+            s = self.scale * samples
+            try:
+                with Image.open(logo_file) as raw_logo:
+                    mark = raw_logo.convert("RGBA")
+                bbox = mark.getchannel("A").point(lambda p: 255 if p > 24 else 0).getbbox()
+                crop = mark.crop(bbox) if bbox else mark
+                cw, ch = crop.size
+                target = int(round(28 * s))
+                sc = target / max(cw, ch)
+                lw, lh = max(1, int(round(cw * sc))), max(1, int(round(ch * sc)))
+                scaled = crop.resize((lw, lh), Image.Resampling.LANCZOS)
+                bitmap.paste(scaled, ((bitmap.width - lw) // 2, (bitmap.height - lh) // 2), scaled)
+                photo = ImageTk.PhotoImage(bitmap.resize(size, Image.Resampling.LANCZOS).convert("RGB"), master=self.root)
+                self.images.append(photo)
+                return photo
+            except Exception:  # noqa: BLE001
+                pass
+        # Normalized cursor-plane facets scaled cleanly over the wizard background (fallback).
+        def tx(x, y, s):
+            return ((5.0 + (x - 269.0) * 24.0 / 536.0) * s, (5.0 + (y - 213.0) * 24.0 / 595.0) * s)
+
+        lit = [(269, 214), (719, 444), (714, 463), (583, 508), (681, 627), (777, 621), (804, 651), (713, 688), (710, 723)]
+        shade = [(269, 214), (440, 687), (459, 685), (518, 564), (617, 682), (591, 768), (613, 808), (673, 722), (710, 723)]
 
         def paint(draw, scale):
-            draw.ellipse((1 * scale, 1 * scale, 33 * scale, 33 * scale), fill="#253D36")
-            draw.polygon([tx(x, y, scale) for x, y in shade], fill="#248B71")
-            draw.polygon([tx(x, y, scale) for x, y in lit], fill=ACCENT)
-            draw.line([tx(67.78, 52.05, scale), tx(378.64, 404.49, scale)],
-                      fill="#F2FFF9", width=max(1, round(0.8 * scale)))
+            draw.polygon([tx(x, y, scale) for x, y in shade], fill="#555558")
+            draw.polygon([tx(x, y, scale) for x, y in lit], fill="#9A9AA0")
+            draw.line([tx(269, 214, scale), tx(710, 723, scale)],
+                      fill="#C8C8CC", width=max(1, round(0.8 * scale)))
         return self.artwork(34, 34, BG, paint)
 
     def configure_style(self):
@@ -301,14 +324,6 @@ class SetupWizard:
         self.result = Preferences(self.eye.get(), self.tracking.get(), self.voice.get(),
                                   self.palm.get(), self.startup.get())
         self.root.destroy()
-
-
-def icon_path():
-    here = Path(__file__).resolve().parent
-    for candidate in (here / "pilot.ico", here / "packaging" / "pilot.ico"):
-        if candidate.exists():
-            return candidate
-    return None
 
 
 def apply_window_icon(window):

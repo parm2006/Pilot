@@ -382,6 +382,47 @@ class VoiceLoggingTests(unittest.TestCase):
         # Long conversational speech never triggers intent commands
         self.assertIsNone(router.route("I think we should scroll some more later when we finish reading"))
 
+    def test_unified_center_calibrate_and_close_phonetic_matching(self):
+        table, _, errors = load_commands(Path(__file__).resolve().parents[1] / "commands.json")
+        self.assertEqual(errors, [])
+        router = Router(table)
+
+        # Unified center/recenter and calibrate/recalibrate
+        for phrase in ("center", "recenter", "re-center", "a recenter", "center cursor", "hey pilot re-center"):
+            with self.subTest(center=phrase):
+                r = router.route(phrase)
+                self.assertIsNotNone(r)
+                self.assertEqual(r.command.builtin, "recenter")
+
+        for phrase in ("calibrate", "recalibrate", "re-calibrate", "a calibrate", "calibrate pilot"):
+            with self.subTest(cal=phrase):
+                r = router.route(phrase)
+                self.assertIsNotNone(r)
+                self.assertEqual(r.command.builtin, "recal")
+
+        # Close/phonetic ASR misrecognitions
+        for phrase, expected in {
+            "cause pilot": "pause_pilot",
+            "paws pilot": "pause_pilot",
+            "stock pilot": "stop_all",
+            "resenter": "recenter",
+            "dick tate": "dictate",
+        }.items():
+            with self.subTest(close=phrase):
+                r = router.route(phrase)
+                self.assertIsNotNone(r, f"expected close match for {phrase!r}")
+                self.assertEqual(r.command.builtin, expected)
+
+        # False-positive safety & destructive command exclusion
+        for bad in (
+            "so", "random pilot", "preceptor", "close windo",
+            "so close window", "a close tab", "so delete", "now delete",
+            "so close pilot", "well cut", "loss pilot",
+            "this is a normal sentence about pilots",
+        ):
+            with self.subTest(reject=bad):
+                self.assertIsNone(router.route(bad))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,11 +62,17 @@ import numpy as np
 
 warnings.filterwarnings("ignore", message=r".*SymbolDatabase\.GetPrototype\(\) is deprecated.*", category=UserWarning)
 
-from pilot_paths import APP_DIR, cached_data, migrate_settings, session_log
+from pilot_paths import APP_DIR, cached_data, icon_path, migrate_settings, session_log
 from pilot_snap import ClickSnapper, NumberOverlay, match_element_by_name
 from pilot_ir import AutoCamera, IRCamera, has_ir_camera
 from pilot_dictation import foreground_window, window_title
-from pilot_ring import MicCursor
+from pilot_ring import CursorTheme
+
+try:
+    from pilot_startup import signal_startup_ready
+except ImportError:
+    def signal_startup_ready():
+        return False
 
 try:
     from pilot_voice import VoiceSystem
@@ -851,6 +857,51 @@ def analyse_wink(rest, left, right) -> dict:
 # --------------------------------------------------------------------------- #
 # calibration UI (full-screen OpenCV window)
 # --------------------------------------------------------------------------- #
+_CV_ICON_HANDLES: dict[str, tuple[int, int]] = {}
+
+
+def apply_cv_window_icon(title: str):
+    """Apply Pilot's .ico logo to an OpenCV window's titlebar and Alt+Tab entry."""
+    if sys.platform != "win32":
+        return
+    ico = icon_path()
+    if ico is None:
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        user32 = ctypes.WinDLL("user32", use_last_error=True)
+        user32.FindWindowW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR)
+        user32.FindWindowW.restype = wintypes.HWND
+        user32.LoadImageW.argtypes = (
+            wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        )
+        user32.LoadImageW.restype = wintypes.HANDLE
+        user32.SendMessageW.argtypes = (wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
+        user32.SendMessageW.restype = ctypes.c_ssize_t
+
+        hwnd = user32.FindWindowW(None, title)
+        if not hwnd:
+            return
+        key = str(ico)
+        handles = _CV_ICON_HANDLES.get(key)
+        if handles is None:
+            IMAGE_ICON, LR_LOADFROMFILE = 1, 0x0010
+            hsmall = user32.LoadImageW(None, key, IMAGE_ICON, 16, 16, LR_LOADFROMFILE)
+            hbig = user32.LoadImageW(None, key, IMAGE_ICON, 32, 32, LR_LOADFROMFILE)
+            handles = (int(hsmall or 0), int(hbig or 0))
+            _CV_ICON_HANDLES[key] = handles
+        WM_SETICON = 0x0080
+        if handles[0]:
+            user32.SendMessageW(hwnd, WM_SETICON, 0, handles[0])
+        if handles[1]:
+            user32.SendMessageW(hwnd, WM_SETICON, 1, handles[1])
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def bring_window_to_front(title: str, *, topmost: bool = True):
     """Raise an OpenCV window in front of other apps, especially after hidden wake launch."""
     try:
@@ -892,6 +943,7 @@ def bring_window_to_front(title: str, *, topmost: bool = True):
         hwnd = user32.FindWindowW(None, title)
         if not hwnd:
             return
+        apply_cv_window_icon(title)
         SW_RESTORE, SW_SHOW = 9, 5
         HWND_TOPMOST = wintypes.HWND(-1)
         HWND_NOTOPMOST = wintypes.HWND(-2)
@@ -1164,17 +1216,51 @@ def _win_send_mouse(flags: int, x: Optional[int] = None, y: Optional[int] = None
 
 class Mouse:
     def __init__(self, dry=False):
-        try:
-            import pyautogui
-        except Exception as e:  # noqa: BLE001
-            sys.exit(f"pyautogui is required ({e}). pip install pyautogui")
-        pyautogui.FAILSAFE = False
-        pyautogui.PAUSE = 0
-        self.pg, self.dry = pyautogui, dry
-        size = pyautogui.size()
-        self.W, self.H = int(size[0]), int(size[1])
-        pos = pyautogui.position()
-        self.x, self.y = int(pos[0]), int(pos[1])
+        self.dry = dry
+        self._pg = None
+        self._pg_lock = threading.Lock()
+        self.W = 0
+        self.H = 0
+        self.x = 0
+        self.y = 0
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                user32 = ctypes.WinDLL("user32", use_last_error=True)
+                user32.GetSystemMetrics.argtypes = (ctypes.c_int,)
+                user32.GetSystemMetrics.restype = ctypes.c_int
+                user32.GetCursorPos.argtypes = (ctypes.POINTER(wintypes.POINT),)
+                user32.GetCursorPos.restype = wintypes.BOOL
+                w = int(user32.GetSystemMetrics(0))
+                h = int(user32.GetSystemMetrics(1))
+                pt = wintypes.POINT()
+                if w > 0 and h > 0:
+                    self.W, self.H = w, h
+                    if user32.GetCursorPos(ctypes.byref(pt)):
+                        self.x, self.y = int(pt.x), int(pt.y)
+            except Exception:  # noqa: BLE001
+                self.W = self.H = 0
+        if self.W <= 0 or self.H <= 0:
+            size = self.pg.size()
+            self.W, self.H = int(size[0]), int(size[1])
+            pos = self.pg.position()
+            self.x, self.y = int(pos[0]), int(pos[1])
+
+    @property
+    def pg(self):
+        if self._pg is None:
+            with self._pg_lock:
+                if self._pg is None:
+                    try:
+                        import pyautogui
+                    except Exception as e:  # noqa: BLE001
+                        sys.exit(f"pyautogui is required ({e}). pip install pyautogui")
+                    pyautogui.FAILSAFE = False
+                    pyautogui.PAUSE = 0
+                    self._pg = pyautogui
+        return self._pg
 
     def move(self, x, y):
         self.x, self.y = int(x), int(y)
@@ -1186,6 +1272,12 @@ class Mouse:
         if self.dry:
             print(f"[DRY RUN] Click {button} at ({self.x}, {self.y})")
             return
+        if button == "left":
+            if _win_send_mouse(0x0002 | 0x0004):
+                return
+        elif button == "right":
+            if _win_send_mouse(0x0008 | 0x0010):
+                return
         self.pg.click(button=button, _pause=False)
 
     def down(self, button="left"):
@@ -1397,6 +1489,7 @@ def parse_args(argv=None):
                    help="disable snapping clicks onto nearby UI Automation controls")
     p.add_argument("--recalibrate", action="store_true")
     p.add_argument("--no-preview", action="store_true")
+    p.add_argument("--from-wake", action="store_true", help=argparse.SUPPRESS)
     p.add_argument("--dry-run", action="store_true", help="track and show everything but never touch the mouse")
     p.add_argument("--paused", "--start-paused", dest="start_paused", action="store_true",
                    help="start with cursor control paused (close both eyes ~1.2s or say 'resume pilot')")
@@ -1453,6 +1546,8 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
     model = ensure_model()
     profile = {} if args.recalibrate else load_profile(W, H)
     profile_ready = bool(profile and "F" in profile and "wink" in profile)
+    from_wake = bool(getattr(args, "from_wake", False))
+    startup_waiting = (startup_ring is not None) or from_wake
     cam = None
     ctl = Controls()
     hotkeys = None
@@ -1464,7 +1559,7 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
     )
     uia_query = snapper if snapper is not None else ClickSnapper(radius=0)
     overlay = NumberOverlay(W, H)
-    mic_cursor = MicCursor(enabled=not args.dry_run)
+    cursor_theme = CursorTheme(enabled=not args.dry_run)
 
     def _move_and_sync(tx: int, ty: int):
         nonlocal last_sent
@@ -1502,28 +1597,58 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
     tracker = None
     tracker_thread = threading.Thread(target=_init_tracker, daemon=True, name="tracker-init")
     tracker_thread.start()
+    voice_box = [None, None, 0.0]
+    voice_init_thread = None
+    voice_failed = False
+
+    def _init_voice():
+        t_v = time.perf_counter()
+        try:
+            vs = VoiceSystem(args, mouse, Path(__file__).resolve().parent)
+            vs.start()
+            voice_box[0] = vs
+        except BaseException as exc:  # noqa: BLE001
+            voice_box[1] = exc
+        finally:
+            voice_box[2] = (time.perf_counter() - t_v) * 1000.0
+
     try:
-        # Start VoiceSystem immediately alongside camera & tracker when already calibrated.
+        # Initialize & start VoiceSystem in parallel with camera & tracker when already calibrated.
         if profile_ready and not args.no_voice and VoiceSystem is not None:
-            voice = VoiceSystem(args, mouse, Path(__file__).resolve().parent)
-            voice.start()
+            voice_init_thread = threading.Thread(target=_init_voice, daemon=True, name="voice-init")
+            voice_init_thread.start()
         t_cam = time.perf_counter()
         raw_cam = open_camera(args.camera, args.cam_width, args.cam_height)
         is_live_cam = isinstance(raw_cam, (cv2.VideoCapture, AutoCamera, IRCamera))
         cam = _FrameGrabber(raw_cam) if is_live_cam else raw_cam
         cam_ms = (time.perf_counter() - t_cam) * 1000.0
         tracker_thread.join()
+        if voice_init_thread is not None:
+            voice_init_thread.join()
+            voice_init_thread = None
+            if voice_box[1] is not None:
+                voice_failed = True
+                print(f"[voice] unavailable: {voice_box[1]}", flush=True)
+            else:
+                voice = voice_box[0]
+                voice_box[0] = None
         if tracker_box[1] is not None:
             raise tracker_box[1]
         tracker = tracker_box[0]
         print(
             f"[startup] mouse={mouse_ms:.0f}ms, camera={cam_ms:.0f}ms, "
-            f"tracker={tracker_box[2]:.0f}ms, total={(time.perf_counter() - t_start) * 1000:.0f}ms",
+            f"tracker={tracker_box[2]:.0f}ms, voice_init={voice_box[2]:.0f}ms, "
+            f"total={(time.perf_counter() - t_start) * 1000:.0f}ms",
             flush=True,
         )
         hotkeys = start_hotkeys(ctl)
-        if startup_ring is not None and not profile_ready:
-            startup_ring.stop(ok=False)
+        if not profile_ready:
+            if startup_ring is not None:
+                startup_ring.stop(ok=False)
+                startup_ring = None
+            if from_wake:
+                signal_startup_ready()
+            startup_waiting = False
         try:
             profile = ensure_calibration(profile, cam, tracker, W, H)
         except CalibrationAborted:
@@ -1539,9 +1664,9 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
         mapper, input_name = build_mapper(F, P, W, H, args.input)
         engine = CursorEngine(W, H, mapper, args.gain, args.smoothing)
         engine.sync_pos(mouse.x, mouse.y)
-        preview = None if args.no_preview else Preview(screen=(W, H))
+        preview = None
         wink = make_wink(profile, args)
-        if voice is None and not args.no_voice and VoiceSystem is not None:
+        if voice is None and not voice_failed and not args.no_voice and VoiceSystem is not None:
             voice = VoiceSystem(args, mouse, Path(__file__).resolve().parent)
             voice.start()
 
@@ -1560,7 +1685,33 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
         swap_str = " [SWAP: Right=click, Left=right-click]" if args.right else ""
         print(f"Running. Cursor control is {init_state}{swap_str}. Close eyes ~1.2s to pause/resume, "
               f"or use voice ('center cursor', 'recalibrate', 'dictate', 'show numbers', 'stop pilot').")
-        print(f"[startup] tracking active in {time.perf_counter() - t_start:.2f}s", flush=True)
+
+        def _is_dictating() -> bool:
+            return voice is not None and voice.engine.status in ("DICTATING", "TRANSCRIBING")
+
+        def _update_cursor_theme():
+            if startup_waiting or startup_ring is not None:
+                return
+            if _is_dictating():
+                cursor_theme.set_mode("mic")
+            elif paused:
+                cursor_theme.set_mode("normal")
+            else:
+                cursor_theme.set_mode("pilot")
+
+        def _finish_startup():
+            nonlocal startup_ring, startup_waiting, preview
+            if startup_ring is not None:
+                startup_ring.stop(ok=True)
+                startup_ring = None
+            if startup_waiting:
+                if from_wake:
+                    signal_startup_ready()
+                    time.sleep(0.03)
+                startup_waiting = False
+            _update_cursor_theme()
+            if preview is None and not args.no_preview:
+                preview = Preview(screen=(W, H))
 
         def set_paused(new_paused: bool, t_now: float, note: str = ""):
             nonlocal paused, flash_text, flash_until
@@ -1570,13 +1721,11 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
                 release_drag(t_now)
             else:
                 engine.release(t_now)
+            _update_cursor_theme()
             flash_text, flash_until = ("PAUSED" if paused else "RESUMED"), t_now + 0.9
             status_str = "PAUSED" if paused else "ACTIVE"
             suffix = f" ({note})" if note else ""
             print(f"[CURSOR CONTROL] {status_str}{suffix}", flush=True)
-
-        def _is_dictating() -> bool:
-            return voice is not None and voice.engine.status in ("DICTATING", "TRANSCRIBING")
 
         def _sync_dictation(t_now: float) -> bool:
             nonlocal was_dictating, was_frozen
@@ -1584,14 +1733,14 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
             if dictating and not was_dictating:
                 release_drag(t_now)
                 wink.clear()
-                mic_cursor.show()
+                cursor_theme.set_mode("mic")
                 was_dictating = True
             elif was_dictating and not dictating:
-                mic_cursor.restore()
                 engine.release(t_now)
                 wink.clear()
                 was_frozen = False
                 was_dictating = False
+                _update_cursor_theme()
             return dictating
 
         def _handle_voice(frame_or_none, t_now: float) -> bool:
@@ -1663,6 +1812,20 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
                     ctl.push(b)
             return stop_all
 
+        if startup_waiting or startup_ring is not None:
+            while startup_waiting or startup_ring is not None:
+                if ctl.take("quit"):
+                    return
+                if voice is None or voice.engine.status != "STARTING" or time.perf_counter() >= ring_deadline:
+                    _finish_startup()
+                    break
+                time.sleep(0.01)
+        else:
+            _finish_startup()
+        prev_t = time.perf_counter()
+        next_cursor_tick = prev_t
+        print(f"[startup] ready and active in {prev_t - t_start:.2f}s", flush=True)
+
         while True:
             is_new_frame = True
             if hasattr(cam, "poll_new"):
@@ -1672,11 +1835,6 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
             else:
                 frame = read_frame(cam) if cam is not None else None
             now = time.perf_counter()
-            if startup_ring is not None and (
-                voice is None or voice.engine.status != "STARTING" or now >= ring_deadline
-            ):
-                startup_ring.stop(ok=True)
-                startup_ring = None
             if overlay.visible and overlay.owner_hwnd is not None:
                 cur_fg = foreground_window()
                 if cur_fg != overlay.owner_hwnd:
@@ -1796,6 +1954,7 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
             for cmd in ("recal", "wink"):
                 if ctl.take(cmd):
                     release_drag(now)
+                    cursor_theme.set_mode("normal")
                     try:
                         profile = ensure_calibration(profile, cam, tracker, W, H,
                                                      force_pose=(cmd == "recal"),
@@ -1821,6 +1980,7 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
                         if voice is not None:
                             voice.clear_events()
                         ctl.clear()
+                        _update_cursor_theme()
                     obs = None
 
             # ---------------- voice (+ hand mute) --------------------------------
@@ -1936,15 +2096,27 @@ def _run(args, *, on_calibrated=None, startup_ring=None):
     except KeyboardInterrupt:
         pass
     finally:
-        mic_cursor.restore()
+        cursor_theme.restore()
         if startup_ring is not None:
             startup_ring.stop(ok=False)
+        if from_wake:
+            signal_startup_ready()
         if dragging:
             mouse.up()
         overlay.close()
         uia_query.close()
+        if voice_init_thread is not None:
+            try:
+                voice_init_thread.join(timeout=2.0)
+            except Exception:  # noqa: BLE001
+                pass
         if voice is not None:
             voice.stop()
+        elif voice_box[0] is not None:
+            try:
+                voice_box[0].stop()
+            except Exception:  # noqa: BLE001
+                pass
         if cam is not None:
             try:
                 cam.release()

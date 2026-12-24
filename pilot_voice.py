@@ -24,6 +24,7 @@ The Vosk model (~40 MB) and the MediaPipe hand model (~8 MB) download automatica
 """
 from __future__ import annotations
 
+import difflib
 import json
 import os
 import queue
@@ -475,6 +476,51 @@ def _is_safe_repeatable(cmd: Command) -> bool:
     return any(k in a for k in ("keys", "scroll", "hscroll", "mouse"))
 
 
+_ASR_LEADIN_WORDS = frozenset({"a", "an", "the", "uh", "um", "ah", "oh", "er", "so", "well", "now"})
+_CLOSE_EXCLUDED_PHRASES = frozenset({
+    "close window", "close tab", "close pilot", "delete", "delete key", "delete that",
+    "delete word", "delete forward", "delete line", "delete to end",
+    "delete to start", "cut", "cut that", "media stop",
+})
+
+
+def _strip_asr_leadin(clean: str) -> str:
+    tokens = clean.split()
+    if len(tokens) >= 2 and tokens[0] in _ASR_LEADIN_WORDS:
+        return " ".join(tokens[1:])
+    return clean
+
+
+def _join_prefix_compounds(text: str) -> str:
+    return re.sub(r"\b(re|un) ([a-z]{3,})\b", r"\1\2", text)
+
+
+def _phonetic_word(word: str) -> str:
+    w = re.sub(r"[^a-z]", "", word.lower())
+    if not w:
+        return ""
+    w = w.replace("ph", "f").replace("kn", "n").replace("wr", "r").replace("wh", "w").replace("qu", "kw")
+    w = w.replace("ck", "k").replace("q", "k")
+    w = re.sub(r"c(?=[eiy])", "s", w).replace("c", "k")
+    w = w.replace("x", "ks").replace("z", "s").replace("v", "f").replace("d", "t").replace("b", "p")
+    w = w.replace("aw", "o").replace("au", "o").replace("ou", "o")
+    w = w.replace("ee", "i").replace("ea", "i").replace("ie", "i")
+    if len(w) >= 4 and w.endswith("e"):
+        w = w[:-1]
+    # Collapse consecutive duplicate characters.
+    out = [w[0]]
+    for ch in w[1:]:
+        if ch != out[-1]:
+            out.append(ch)
+    head = out[0]
+    tail = "".join(ch for ch in out[1:] if ch not in "aeiou")
+    return head + tail
+
+
+def _phonetic_key(text: str) -> str:
+    return " ".join(_phonetic_word(tok) for tok in text.split() if tok)
+
+
 class Router:
     def __init__(self, table, embedder=None, min_sim=0.60, margin=0.04, max_words=6, verbose=False,
                  app_catalog: Optional[AppCatalog] = None):
@@ -482,6 +528,7 @@ class Router:
         self.max_words, self.verbose = max_words, verbose
         self.app_catalog = app_catalog
         self.table: dict[str, Command] = {}
+        self._close_candidates: list[tuple[str, list[str], str, str, Command]] = []
         self._index = None
         self.index_state = "off" if embedder is None else "building"
         self._warned = False
@@ -750,6 +797,12 @@ class Router:
 
     def set_commands(self, table):
         self.table = table
+        self._close_candidates = [
+            (key, toks, "".join(toks), _phonetic_key(key), cmd)
+            for key, cmd in table.items()
+            if len(key) >= 5 and key not in _CLOSE_EXCLUDED_PHRASES and cmd.phrase not in _CLOSE_EXCLUDED_PHRASES
+            for toks in (key.split(),)
+        ]
         self._index = None
         if self.embedder is not None:
             self.index_state = "building"
@@ -772,6 +825,72 @@ class Router:
                 self.index_state = f"unavailable ({e})"
                 print(f"[voice] fuzzy matching off: {e}")
 
+    def _close_match(self, clean: str, had_wake: bool = False) -> Optional[Resolved]:
+        if not clean or len(clean) < 5 or len(clean) > 32:
+            return None
+        tokens = clean.split()
+        if not 1 <= len(tokens) <= 4:
+            return None
+        compact = "".join(tokens)
+        q_phon = _phonetic_key(clean)
+        q_phon_compact = _phonetic_key(compact)
+        q_first_phon = _phonetic_key(tokens[0]) if len(tokens) == 2 else ""
+        sm = difflib.SequenceMatcher
+
+        best_score = -1.0
+        second_score = -1.0
+        best_cmd: Optional[Command] = None
+        best_by_phrase: dict[str, tuple[float, Command]] = {}
+        is_single = len(tokens) == 1
+        matched_split_single = False
+
+        for cand_key, cand_toks, cand_compact, cand_phon, cmd in self._close_candidates:
+            if len(cand_toks) == len(tokens):
+                if is_single and (len(clean) < 6 or len(cand_key) < 6):
+                    continue
+                if len(tokens) == 2 and tokens[1] == "pilot" and cand_toks[1] == "pilot":
+                    w_char = sm(None, tokens[0], cand_toks[0]).ratio()
+                    w_phon = sm(None, q_first_phon, _phonetic_key(cand_toks[0])).ratio()
+                    if max(w_char, w_phon) < 0.60:
+                        continue
+                char_sim = sm(None, clean, cand_key).ratio()
+                phon_sim = sm(None, q_phon, cand_phon).ratio()
+                score = 0.55 * char_sim + 0.45 * phon_sim
+                split_single = False
+            elif len(tokens) == 2 and len(cand_toks) == 1 and len(cand_key) >= 6:
+                char_sim = sm(None, compact, cand_compact).ratio()
+                phon_sim = sm(None, q_phon_compact, cand_phon).ratio()
+                score = 0.55 * char_sim + 0.45 * phon_sim
+                split_single = True
+            else:
+                continue
+
+            prev = best_by_phrase.get(cmd.phrase)
+            if prev is None or score > prev[0]:
+                best_by_phrase[cmd.phrase] = (score, cmd)
+                if score > best_score:
+                    best_score = score
+                    best_cmd = cmd
+                    matched_split_single = split_single
+
+        if best_cmd is None:
+            return None
+        for phrase, (sc, _c) in best_by_phrase.items():
+            if phrase != best_cmd.phrase and sc > second_score:
+                second_score = sc
+
+        if is_single and not matched_split_single:
+            min_score = 0.80 if had_wake else 0.84
+            min_margin = 0.06
+        else:
+            min_score = 0.78 if had_wake else 0.82
+            min_margin = 0.05
+        if self.verbose:
+            print(f"[voice] close '{clean}': {best_cmd.phrase} {best_score:.2f} (2nd {second_score:.2f})")
+        if best_score >= min_score and (best_score - second_score) >= min_margin:
+            return Resolved(best_cmd.phrase, best_cmd, "close", best_score)
+        return None
+
     def route(self, text: str) -> Optional[Resolved]:
         t = norm_text(text)
         if not t:
@@ -781,11 +900,36 @@ class Router:
             return self._remember(Resolved(cmd.phrase, cmd, "exact"))
         clean = strip_command_wrappers(t)
         had_wake = clean != t
-        if had_wake:
-            cmd = self.table.get(clean)
+        joined_clean = _join_prefix_compounds(clean)
+        leadin_clean = _strip_asr_leadin(clean)
+        joined_leadin = _join_prefix_compounds(leadin_clean)
+        seen_cands: set[str] = set()
+        exact_cands: list[str] = []
+        leadin_only_cands: set[str] = set()
+        for cand in (clean, joined_clean, t):
+            if cand and cand not in seen_cands:
+                seen_cands.add(cand)
+                exact_cands.append(cand)
+        for cand in (leadin_clean, joined_leadin):
+            if cand and cand not in seen_cands:
+                seen_cands.add(cand)
+                exact_cands.append(cand)
+                leadin_only_cands.add(cand)
+        for cand in exact_cands:
+            cmd = self.table.get(cand)
             if cmd is not None:
+                if cand in leadin_only_cands and (
+                    cand in _CLOSE_EXCLUDED_PHRASES
+                    or cmd.phrase in _CLOSE_EXCLUDED_PHRASES
+                    or cmd.builtin == "stop_all"
+                ):
+                    continue
                 return self._remember(Resolved(cmd.phrase, cmd, "exact"))
-        for cand in ((clean, t) if had_wake else (t,)):
+        best_clean = joined_clean or clean or t
+        best_leadin = joined_leadin or leadin_clean
+        for cand in exact_cands:
+            if cand in leadin_only_cands:
+                continue
             combo = parse_combo(cand)
             if combo:
                 try:
@@ -816,15 +960,24 @@ class Router:
             if target is not None:
                 label = f"click {target}"
                 return self._remember(Resolved(label, Command(label, {"builtin": "click_element", "arg": target}, [], False), "uia"))
-        first = clean.split()[0] if clean else t.split()[0]
+        first = best_clean.split()[0] if best_clean else t.split()[0]
         if first in MODIFIER_WORDS or first in ("press", "key", "click", "number"):
             return None
         if self.app_catalog is not None and first in ("open", "launch"):
             return None
-        intent = self._parse_natural(clean, had_wake=had_wake)
+        intent = self._parse_natural(best_clean, had_wake=had_wake)
         if intent is not None:
             return self._remember(intent)
-        return self._remember(self.fuzzy(clean))
+        close = self._close_match(best_clean, had_wake=had_wake)
+        if close is None and best_leadin != best_clean and best_leadin:
+            lead_first = best_leadin.split()[0]
+            if (lead_first not in MODIFIER_WORDS
+                    and lead_first not in ("press", "key", "click", "number")
+                    and not (self.app_catalog is not None and lead_first in ("open", "launch"))):
+                close = self._close_match(best_leadin, had_wake=had_wake)
+        if close is not None:
+            return self._remember(close)
+        return self._remember(self.fuzzy(best_clean))
 
     def fuzzy(self, t: str) -> Optional[Resolved]:
         index = self._index
@@ -1049,9 +1202,11 @@ def is_open_palm(landmarks, world_landmarks, handedness, frame_aspect) -> bool:
 class HandGate:
     """Mute after `on_checks` open-palm checks; hold for `off_s` after the gesture ends."""
 
-    def __init__(self, landmarker=None, every=3, on_checks=2, off_s=0.7, width=320):
+    def __init__(self, landmarker=None, every=3, on_checks=2, off_s=0.7, width=320, lazy: bool = False):
         self.every, self.on_checks, self.off_s, self.width = max(1, every), on_checks, off_s, width
-        self.lm = landmarker if landmarker is not None else self._make_landmarker()
+        self._lm_lock = threading.Lock()
+        self._closed = False
+        self.lm = landmarker if landmarker is not None else (None if lazy else self._make_landmarker())
         self.n = 0
         self.hits = 0
         self.up = False
@@ -1073,11 +1228,17 @@ class HandGate:
     def _detect(self, frame_bgr) -> bool:
         import cv2
         import mediapipe as mp
+        with self._lm_lock:
+            if self._closed:
+                return False
+            if self.lm is None:
+                self.lm = self._make_landmarker()
+            lm = self.lm
         h, w = frame_bgr.shape[:2]
         small = cv2.resize(frame_bgr, (self.width, max(1, int(h * self.width / w))))
         rgb = cv2.cvtColor(small, cv2.COLOR_BGR2RGB)
         self._ts += 33 * self.every
-        res = self.lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), self._ts)
+        res = lm.detect_for_video(mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb), self._ts)
         return any(is_open_palm(image, world, side, small.shape[1] / small.shape[0])
                    for image, world, side in
                    zip(res.hand_landmarks, res.hand_world_landmarks, res.handedness))
@@ -1099,9 +1260,13 @@ class HandGate:
         return self.up
 
     def close(self):
-        if self.lm is not None:
+        with self._lm_lock:
+            self._closed = True
+            lm = self.lm
+            self.lm = None
+        if lm is not None:
             try:
-                self.lm.close()
+                lm.close()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -1689,7 +1854,7 @@ class VoiceEngine(threading.Thread):
             vad_cfg.silero_vad.model = str(vad_path)
             vad_cfg.silero_vad.threshold = 0.35
             vad_cfg.silero_vad.min_speech_duration = 0.12
-            vad_cfg.silero_vad.min_silence_duration = 0.40
+            vad_cfg.silero_vad.min_silence_duration = 0.32
             vad_cfg.sample_rate = SAMPLE_RATE
             vad = sherpa_onnx.VoiceActivityDetector(vad_cfg, buffer_size_in_seconds=30)
             print(f"[startup] Moonshine+VAD ready in {(time.perf_counter() - t_voice0) * 1000:.0f}ms (4 CPU threads)", flush=True)
@@ -1701,7 +1866,7 @@ class VoiceEngine(threading.Thread):
 
         pending_f32 = np.zeros(0, dtype=np.float32)
         # Sample-indexed ring buffer so pre-roll NEVER overlaps vad.front.samples.
-        pre_n = int(0.16 * SAMPLE_RATE)
+        pre_n = int(0.20 * SAMPLE_RATE)
         max_ring = 20 * SAMPLE_RATE
         ring = np.zeros(0, dtype=np.float32)
         ring_start = 0
@@ -1785,13 +1950,16 @@ class VoiceEngine(threading.Thread):
                 norm = norm_text(text)
                 print(f"[voice] heard: {text!r}", flush=True)
                 if paused:
-                    cmd = self.router.table.get(norm)
+                    clean_norm = strip_command_wrappers(norm)
+                    cmd = self.router.table.get(norm) or self.router.table.get(clean_norm)
                     if cmd is not None and cmd.builtin in ("resume_listener", "stop_all"):
                         self._emit(Resolved(cmd.phrase, cmd, "exact"), text)
                     continue
                 if busy:
-                    cmd = self.router.table.get(norm)
-                    if cmd is not None and cmd.builtin == "stop_all" and len(norm.split()) >= 2:
+                    clean_norm = strip_command_wrappers(norm)
+                    matched_key = norm if norm in self.router.table else (clean_norm if clean_norm in self.router.table else "")
+                    cmd = self.router.table.get(matched_key) if matched_key else None
+                    if cmd is not None and cmd.builtin == "stop_all" and len(matched_key.split()) >= 2:
                         self.cancel_dictation()
                         self._emit(Resolved(cmd.phrase, cmd, "exact"), text)
                     continue
@@ -2054,7 +2222,7 @@ class VoiceSystem:
         self._hand_thread: Optional[threading.Thread] = None
         if not args.no_hand_mute:
             try:
-                self.hand = HandGate(every=args.hand_every)
+                self.hand = HandGate(every=args.hand_every, lazy=True)
             except Exception as e:  # noqa: BLE001
                 print(f"[voice] hand muting off: {e}")
         self._mtime = self._stat()

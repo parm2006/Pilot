@@ -221,8 +221,8 @@
     "stop pilot":           { "builtin": "stop_all", "fuzzy": false, "aliases": ["quit pilot", "shut down pilot", "close pilot", "exit pilot"] },
     "pause pilot":          { "builtin": "pause_pilot", "fuzzy": false, "aliases": ["pause", "pause cursor", "freeze cursor", "freeze pilot", "stop moving"] },
     "resume pilot":         { "builtin": "resume_pilot", "fuzzy": false, "aliases": ["resume", "start", "start pilot", "resume cursor", "start cursor", "unpause", "unpause pilot", "wake pilot"] },
-    "center cursor":        { "builtin": "recenter", "aliases": ["recenter", "reset cursor"] },
-    "recalibrate":          { "builtin": "recal", "fuzzy": false, "aliases": ["calibrate cursor", "recalibrate cursor"] },
+    "center cursor":        { "builtin": "recenter", "aliases": ["center", "recenter", "re center", "reset cursor", "center mouse", "recenter cursor", "recenter mouse"] },
+    "recalibrate":          { "builtin": "recal", "fuzzy": false, "aliases": ["calibrate", "re calibrate", "calibrate cursor", "recalibrate cursor", "calibrate pilot", "recalibrate pilot"] },
     "calibrate winks":      { "builtin": "wink", "fuzzy": false, "aliases": ["calibrate clicks"] },
     "switch tracking input": { "builtin": "input", "fuzzy": false, "aliases": ["change tracking input"] }
   }

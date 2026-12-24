@@ -129,6 +129,22 @@ def session_log(header: str = "", log_path: Path | None = None):
             pass
 
 
+def icon_path() -> Path | None:
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "pilot.ico", here / "packaging" / "pilot.ico"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
+def logo_path() -> Path | None:
+    here = Path(__file__).resolve().parent
+    for candidate in (here / "pilot-logo.png", here / "assets" / "pilot-logo.png"):
+        if candidate.exists():
+            return candidate
+    return None
+
+
 def cached_data(name):
     path = APP_DIR / name
     legacy = LEGACY_DIR / name

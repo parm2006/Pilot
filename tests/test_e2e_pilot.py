@@ -445,26 +445,123 @@ class DictationAndRoutingRobustnessTests(unittest.TestCase):
         self.assertLessEqual(max(x for _, x, _ in moves), 1050)
         self.assertLess(moves[-1][1], 900)
 
-    def test_mic_cursor_shows_on_dictation_and_restores_on_exit(self):
+    def test_cursor_theme_switches_pilot_mic_and_normal_modes(self):
         steps = [_obs_step(yaw=0.0, pitch=0.0) for _ in range(3)]
         steps.extend([_obs_step(yaw=10.0, pitch=0.0) for _ in range(3)])
         steps.extend([_obs_step(yaw=0.0, pitch=0.0) for _ in range(3)])
 
-        fake_mic = Mock()
+        fake_theme = Mock()
 
         def set_dictating(status):
             def _hook(vs, _ctl, _m):
                 vs.engine.status = status
             return _hook
 
-        with patch.object(pilot, "MicCursor", return_value=fake_mic):
+        with patch.object(pilot, "CursorTheme", return_value=fake_theme):
             _run_scripted_session(
                 steps,
                 with_voice=True,
                 hook_step={2: set_dictating("DICTATING"), 5: set_dictating("LISTENING")},
             )
-        fake_mic.show.assert_called_once()
-        self.assertGreaterEqual(fake_mic.restore.call_count, 2)  # dictation end + finally cleanup
+        modes = [c.args[0] for c in fake_theme.set_mode.call_args_list]
+        self.assertEqual(modes, ["pilot", "mic", "pilot"])
+        fake_theme.restore.assert_called_once()
+
+    def test_startup_sequence_stops_spinner_before_cursor_and_preview(self):
+        for with_preview in (True, False):
+            with self.subTest(with_preview=with_preview):
+                order = []
+                W, H = 1920, 1080
+                profile = _make_profile(W, H)
+                mouse = _FakeMouse(W, H)
+                clock = _FakeClock()
+
+                class _FakeRing:
+                    def stop(self, ok=True):
+                        order.append(("ring_stop", ok))
+
+                class _FakeTheme:
+                    def set_mode(self, mode):
+                        order.append(("cursor", mode))
+
+                    def restore(self):
+                        pass
+
+                class _FakeEngine:
+                    def __init__(self):
+                        self.checks = 0
+
+                    @property
+                    def status(self):
+                        self.checks += 1
+                        return "STARTING" if self.checks <= 2 else "LISTENING"
+
+                ctl_ref = {}
+
+                class _FakeVS:
+                    def __init__(self, args, m, d):
+                        self.engine = _FakeEngine()
+                        self.events = queue.Queue()
+
+                    def start(self):
+                        pass
+
+                    def stop(self):
+                        pass
+
+                    def pump(self, frame, now):
+                        if not with_preview and "ctl" in ctl_ref:
+                            ctl_ref["ctl"].push("quit")
+                        return []
+
+                    def hud_line(self):
+                        return ""
+
+                    def hud_heard(self):
+                        return ""
+
+                class _SeqPreview(_FakePreview):
+                    def __init__(self, screen=None):
+                        order.append(("preview_open",))
+                        super().__init__(screen=screen, keys=[27])
+
+                class _FakeCam:
+                    def read(self):
+                        return (True, np.zeros((24, 32, 3), dtype=np.uint8))
+
+                    def release(self):
+                        pass
+
+                class _FakeTracker:
+                    def __init__(self, _m):
+                        self.swap_eyes = False
+
+                    def process(self, _f, _t):
+                        return None
+
+                argv = ["--embed-backend", "none"]
+                if not with_preview:
+                    argv.append("--no-preview")
+                with patch.object(pilot, "check_platform"), \
+                     patch.object(pilot, "migrate_settings"), \
+                     patch.object(pilot, "Mouse", return_value=mouse), \
+                     patch.object(pilot, "ensure_model", return_value=_ROOT / "face_landmarker.task"), \
+                     patch.object(pilot, "open_camera", return_value=_FakeCam()), \
+                     patch.object(pilot, "FaceTracker", _FakeTracker), \
+                     patch.object(pilot, "start_hotkeys", side_effect=lambda ctl: ctl_ref.__setitem__("ctl", ctl)), \
+                     patch.object(pilot, "load_profile", return_value=profile), \
+                     patch.object(pilot, "Preview", _SeqPreview), \
+                     patch.object(pilot, "CursorTheme", return_value=_FakeTheme()), \
+                     patch.object(pilot, "VoiceSystem", _FakeVS), \
+                     patch.object(pilot.time, "perf_counter", side_effect=clock.now), \
+                     patch.object(pilot.time, "sleep"), \
+                     patch.object(pilot.cv2, "destroyAllWindows"):
+                    pilot.run(pilot.parse_args(argv), startup_ring=_FakeRing())
+
+                expected = [("ring_stop", True), ("cursor", "pilot")]
+                if with_preview:
+                    expected.append(("preview_open",))
+                self.assertEqual(order, expected)
 
     def test_voice_pause_and_resume_take_effect_immediately(self):
         steps = [_obs_step(yaw=0.0, pitch=0.0) for _ in range(3)]
@@ -501,13 +598,28 @@ $tokens = $errors = $null
 [System.Management.Automation.Language.Parser]::ParseFile('{listener}', [ref]$tokens, [ref]$errors) | Out-Null
 if ($errors) {{ throw ($errors -join '; ') }}
 . '{listener}'
-if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.80; Text='hey pilot'}}))) {{ throw 'hey pilot rejected' }}
-if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.80; Text='start pilot'}}))) {{ throw 'start pilot rejected' }}
-if (Test-WakeResult ([pscustomobject]@{{Confidence=0.95; Text='pilot'}})) {{ throw 'bare pilot accepted' }}
-if (Test-WakeResult ([pscustomobject]@{{Confidence=0.80; Text='autopilot'}})) {{ throw 'autopilot accepted' }}
-if (Test-WakeResult ([pscustomobject]@{{Confidence=0.60; Text='hey pilot'}})) {{ throw 'low conf accepted' }}
+if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.60; Text='hey pilot'}}))) {{ throw 'hey pilot 0.60 rejected' }}
+if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.62; Text='ok pilot'}}))) {{ throw 'ok pilot 0.62 rejected' }}
+if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.70; Text='start pilot'}}))) {{ throw 'start pilot 0.70 rejected' }}
+if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.80; Text='pilot'}}))) {{ throw 'pilot 0.80 rejected' }}
+if (Test-WakeResult ([pscustomobject]@{{Confidence=0.70; Text='pilot'}})) {{ throw 'pilot 0.70 accepted' }}
+if (Test-WakeResult ([pscustomobject]@{{Confidence=0.95; Text='autopilot'}})) {{ throw 'autopilot accepted' }}
+if (Test-WakeResult ([pscustomobject]@{{Confidence=0.95; Text='copilot'}})) {{ throw 'copilot accepted' }}
+if (Test-WakeResult ([pscustomobject]@{{Confidence=0.95; Text='a pilot'}})) {{ throw 'a pilot accepted' }}
+if (Test-WakeResult ([pscustomobject]@{{Confidence=0.50; Text='hey pilot'}})) {{ throw 'low conf accepted' }}
 if (Test-WakeResult ([pscustomobject]@{{Confidence=0.95; Text='hey pilot'; Grammar=[pscustomobject]@{{Name='BackgroundDictation'}}}})) {{ throw 'dictation grammar accepted' }}
 if (-not (Test-WakeResult ([pscustomobject]@{{Confidence=0.85; Text='hey pilot'; Grammar=[pscustomobject]@{{Name='WakeCommands'}}}}))) {{ throw 'WakeCommands grammar rejected' }}
+Initialize-WakeSpinner
+$ev = [System.Threading.EventWaitHandle]::new($false, 'ManualReset', 'Local\\Pilot.TestSpinner.' + [guid]::NewGuid().ToString('N'))
+try {{
+    Start-WakeSpinner $ev
+    Start-Sleep -Milliseconds 60
+    $null = $ev.Set()
+    Start-Sleep -Milliseconds 50
+    Stop-WakeSpinner
+}} finally {{
+    $ev.Dispose()
+}}
 $m = [System.Threading.Mutex]::new($false, 'Local\\Pilot.TestWake.' + [guid]::NewGuid().ToString('N'))
 try {{
     if (-not (Enter-Mutex $m 100)) {{ throw 'Enter-Mutex failed' }}

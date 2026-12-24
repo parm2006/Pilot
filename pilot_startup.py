@@ -14,6 +14,7 @@ DESKTOP_LOCK = r"Local\Pilot.Desktop"
 WAKE_LOCK = r"Local\Pilot.Wake"
 WAKE_MIC_LOCK = r"Local\Pilot.WakeMicrophone"
 WAKE_STOP_EVENT = r"Local\Pilot.WakeStop"
+STARTUP_READY_EVENT = r"Local\Pilot.StartupReady"
 
 WAIT_OBJECT_0 = 0x00000000
 WAIT_ABANDONED = 0x00000080
@@ -96,6 +97,16 @@ def _signal_wake_stop():
     return True
 
 
+def signal_startup_ready():
+    handle = kernel.OpenEventW(0x0002, False, STARTUP_READY_EVENT)  # EVENT_MODIFY_STATE
+    if not handle:
+        return False
+    try:
+        return bool(kernel.SetEvent(handle))
+    finally:
+        kernel.CloseHandle(handle)
+
+
 def _write_run_value(command_line):
     with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, RUN_KEY, access=winreg.KEY_SET_VALUE) as key:
         winreg.SetValueEx(key, RUN_VALUE, 0, winreg.REG_SZ, command_line)
@@ -117,7 +128,7 @@ def disable_wake():
     stop_wake_listener(timeout_ms=3000)
 
 
-def configure_wake(enabled):
+def configure_wake(enabled, *, force_restart=False):
     if not enabled:
         disable_wake()
         return
@@ -139,7 +150,7 @@ def configure_wake(enabled):
     previous_command = wake_registered_command()
     running = wake_running()
     _write_run_value(startup_command)
-    if previous_command == startup_command and running:
+    if previous_command == startup_command and running and not force_restart:
         return
     if (previous_command is not None or running) and _signal_wake_stop():
         with session_lock(WAKE_LOCK, timeout_ms=4000):

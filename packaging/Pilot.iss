@@ -1,5 +1,5 @@
 #ifndef AppVersion
-  #define AppVersion "0.1.1"
+  #define AppVersion "0.2.0"
 #endif
 
 [Setup]
@@ -18,6 +18,8 @@ OutputDir=..\dist\windows-release
 OutputBaseFilename=PilotSetup
 UninstallDisplayIcon={app}\Pilot.exe
 SetupIconFile=pilot.ico
+WizardImageFile=wizard-banner.bmp
+WizardSmallImageFile=wizard-small.bmp
 Compression=lzma2/fast
 SolidCompression=yes
 CloseApplications=yes

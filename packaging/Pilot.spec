@@ -28,7 +28,8 @@ resource = VSVersionInfo(
     ],
 )
 icon_file = str(root / "packaging" / "pilot.ico")
-datas = [(str(root / name), ".") for name in ("commands.json", "pilot_listener.ps1")] + [(icon_file, ".")]
+logo_file = str(root / "assets" / "pilot-logo.png")
+datas = [(str(root / name), ".") for name in ("commands.json", "pilot_listener.ps1")] + [(icon_file, "."), (logo_file, ".")]
 for package in ("mediapipe", "faster_whisper", "sherpa_onnx"):
     try:
         datas += collect_data_files(package)

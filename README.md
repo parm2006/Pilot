@@ -1,3 +1,7 @@
+<p align="left">
+  <img src="assets/pilot-icon.svg" width="56" height="56" alt="Pilot logo">
+</p>
+
 # Pilot
 
 Pilot is an accessibility-focused desktop control tool that lets a user interact with their computer using eye movement, intentional blinks, and voice input.
@@ -31,8 +35,8 @@ The background wake listener is enabled automatically during setup and on each
 desktop launch (and registered at Windows login). It requires an installed
 English Windows Speech recognizer (`en-US` via Windows PowerShell 5.1
 `System.Speech`) and a default microphone. It runs locally and listens for
-**“Hey Pilot,” “start Pilot,” “wake Pilot,”** or **“open Pilot”** (bare
-**“Pilot”** is ignored to reduce false triggers). It releases the microphone
+**“Pilot,” “Hey Pilot,” “OK Pilot,” “start Pilot,” “wake Pilot,”** or **“open Pilot.”**
+It releases the microphone
 while Pilot is open and resumes after the desktop session ends. Uninstall runs
 `Pilot.exe --disable-wake` to remove the startup entry and stop the listener;
 `Pilot.exe --stop-wake` stops the running listener without unregistering it.
