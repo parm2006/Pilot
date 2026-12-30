@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="google-site-verification" content="AiB6LEmytm2HuwIow7iiQG_7K6pFsRf2hGeuXiLvHd8">
+  <meta name="theme-color" content="#f4f7fb">
+  <meta name="description" content="Pilot v0.2.0 — hands-free Windows accessibility tool controlling your cursor with RGB or Active IR eye tracking, blink clicks, and offline Moonshine voice dictation.">
+  <link rel="canonical" href="https://parm2006.github.io/Pilot/">
+  <title>Pilot — Hands-Free Eye Tracking &amp; Voice Control for Windows</title>
+  <link rel="icon" href="assets/pilot-icon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="style.css">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Pilot">
+  <meta property="og:url" content="https://parm2006.github.io/Pilot/">
+  <meta property="og:title" content="Pilot — Hands-Free Eye Tracking &amp; Voice Control for Windows">
+  <meta property="og:description" content="Control Windows hands-free via RGB or dark-room Active IR eye tracking, intentional wink clicks, 120 Hz smoothing, and offline voice dictation.">
+  <meta property="og:image" content="https://parm2006.github.io/Pilot/og-image.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Pilot — Hands-Free Eye Tracking &amp; Voice Control for Windows">
+  <meta name="twitter:description" content="Local RGB + Active IR gaze pointer, wink clicks, Win32 UIA snapping, and offline Moonshine/Silero voice dictation for Windows.">
+  <meta name="twitter:image" content="https://parm2006.github.io/Pilot/og-image.png">
+  <script type="application/ld+json">
+    {
+      "@context": "https://schema.org",
+      "@graph": [
+        { "@type": "WebSite", "@id": "https://parm2006.github.io/Pilot/#website", "name": "Pilot", "url": "https://parm2006.github.io/Pilot/" },
+        {
+          "@type": "SoftwareApplication",
+          "name": "Pilot",
+          "url": "https://parm2006.github.io/Pilot/",
+          "downloadUrl": "https://github.com/parm2006/Pilot/releases/latest/download/PilotSetup.exe",
+          "applicationCategory": "UtilitiesApplication",
+          "operatingSystem": "Windows 10, Windows 11",
+          "softwareVersion": "0.2.0",
+          "isAccessibleForFree": true,
+          "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+          "description": "Hands-free Windows desktop control using RGB or Active IR eye tracking, wink gestures, Win32 UIA click snapping, and offline streaming voice dictation.",
+          "author": { "@type": "Person", "name": "Parth Mohnot", "url": "https://parthmohnot.dev/" },
+          "codeRepository": "https://github.com/parm2006/Pilot"
+        }
+      ]
+    }
+  </script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="header">
+    <div class="wrap header-inner">
+      <a class="brand" href="./"><img src="assets/pilot-icon.svg" width="32" height="32" alt=""><span>Pilot</span></a>
+      <nav class="nav" aria-label="Main">
+        <a class="nav-hide" href="#features">Tracking</a>
+        <a class="nav-hide" href="#shortcuts">Shortcuts</a>
+        <a href="guides/">Guides</a>
+        <a class="nav-source" href="https://github.com/parm2006/Pilot">GitHub</a>
+      </nav>
+    </div>
+  </header>
+
+  <main id="main" class="wrap">
+    <section class="hero" aria-labelledby="title">
+      <div>
+        <h1 id="title">Hands-free Windows control using your eyes and voice.</h1>
+        <p class="description">Pilot v0.2.0 runs locally on Windows with RGB and dark-room Active IR gaze tracking, intentional wink clicks, 120 Hz cursor smoothing, and offline Moonshine voice dictation. Zero cloud video uploads.</p>
+        <div class="cta-row">
+          <a class="button primary" href="https://github.com/parm2006/Pilot/releases/latest/download/PilotSetup.exe">Download PilotSetup.exe</a>
+          <a class="button secondary" href="https://parthmohnot.dev/#projects">Try browser demo</a>
+        </div>
+        <div class="meta-links">
+          <span>v0.2.0 &middot; Windows 10/11 &middot; 251 MB installer</span>
+          <a href="https://github.com/parm2006/Pilot/releases/latest">Release notes</a>
+        </div>
+      </div>
+      <figure class="optical-frame">
+        <svg viewBox="0 0 540 280" role="img" aria-label="Pilot optical and audio pipeline: webcam RGB or Active IR with Windows ALS auto-return feeds face detection, blink aim-freeze, 120 Hz cursor smoothing, and Win32 UIA snapping; microphone feeds offline Moonshine and Silero dictation">
+          <rect x="0" y="0" width="540" height="280" fill="#f4f7fb" rx="6"/>
+          <rect x="24" y="34" width="144" height="86" rx="8" fill="#ffffff" stroke="#b0c0d6" stroke-width="1.5"/>
+          <text x="40" y="64" fill="#0b1324" font-family="Plus Jakarta Sans, sans-serif" font-size="14" font-weight="700">Webcam Input</text>
+          <text x="40" y="86" fill="#53647f" font-family="JetBrains Mono, monospace" font-size="11">RGB 29.7 FPS</text>
+          <text x="40" y="104" fill="#1d4ed8" font-family="JetBrains Mono, monospace" font-size="11">Active IR 29.9 FPS</text>
+
+          <rect x="24" y="160" width="144" height="86" rx="8" fill="#ffffff" stroke="#b0c0d6" stroke-width="1.5"/>
+          <text x="40" y="190" fill="#0b1324" font-family="Plus Jakarta Sans, sans-serif" font-size="14" font-weight="700">Microphone</text>
+          <text x="40" y="212" fill="#53647f" font-family="JetBrains Mono, monospace" font-size="11">Silero VAD</text>
+          <text x="40" y="230" fill="#1d4ed8" font-family="JetBrains Mono, monospace" font-size="11">Moonshine INT8</text>
+
+          <line x1="168" y1="77" x2="206" y2="77" stroke="#1d4ed8" stroke-width="2"/>
+          <line x1="168" y1="203" x2="206" y2="203" stroke="#1d4ed8" stroke-width="2"/>
+
+          <rect x="206" y="34" width="150" height="86" rx="8" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+          <text x="222" y="64" fill="#0b1324" font-family="Plus Jakarta Sans, sans-serif" font-size="14" font-weight="700">Gaze Engine</text>
+          <text x="222" y="86" fill="#53647f" font-family="JetBrains Mono, monospace" font-size="11">Blink aim-freeze</text>
+          <text x="222" y="104" fill="#53647f" font-family="JetBrains Mono, monospace" font-size="11">120 Hz smoothing</text>
+
+          <rect x="206" y="160" width="150" height="86" rx="8" fill="#ffffff" stroke="#b0c0d6" stroke-width="1.5"/>
+          <text x="222" y="190" fill="#0b1324" font-family="Plus Jakarta Sans, sans-serif" font-size="14" font-weight="700">Dictation &amp; Wake</text>
+          <text x="222" y="212" fill="#53647f" font-family="JetBrains Mono, monospace" font-size="11">LocalAgreement-2</text>
+          <text x="222" y="230" fill="#53647f" font-family="JetBrains Mono, monospace" font-size="11">Palm muting</text>
+
+          <line x1="356" y1="77" x2="394" y2="122" stroke="#1d4ed8" stroke-width="2"/>
+          <line x1="356" y1="203" x2="394" y2="158" stroke="#1d4ed8" stroke-width="2"/>
+
+          <rect x="394" y="96" width="122" height="88" rx="8" fill="#0b1324"/>
+          <text x="410" y="128" fill="#ffffff" font-family="Plus Jakarta Sans, sans-serif" font-size="14" font-weight="700">Windows OS</text>
+          <text x="410" y="150" fill="#cbd5e1" font-family="JetBrains Mono, monospace" font-size="11">UIA snap</text>
+          <text x="410" y="168" fill="#93c5fd" font-family="JetBrains Mono, monospace" font-size="11">Local only</text>
+        </svg>
+        <figcaption>Windows Ambient Light Sensor (ALS) switches automatically between RGB and dark-room Active IR.</figcaption>
+      </figure>
+    </section>
+
+    <div class="spec-row" aria-label="Verified live benchmark metrics">
+      <div class="spec-cell"><strong>100%</strong><span>Face detection &amp; blink aim-freeze in RGB &amp; IR runs</span></div>
+      <div class="spec-cell"><strong>10 / 10</strong><span>Left-wink clicks &amp; 5/5 eye-drags (0 cross-talk)</span></div>
+      <div class="spec-cell"><strong>&minus;53.4%</strong><span>Compute jitter in Active IR (29.9 FPS, 14.55 ms p50)</span></div>
+      <div class="spec-cell"><strong>120 Hz</strong><span>Cursor interpolation + Win32 UIA click snapping</span></div>
+    </div>
+
+    <section id="features" class="section" aria-labelledby="features-title">
+      <div class="section-head">
+        <h2 id="features-title">Designed for real rooms and everyday software</h2>
+        <p>Built as a dependable accessibility companion with clear pause, recalibration, and emergency-stop controls.</p>
+      </div>
+      <div class="split">
+        <article class="card">
+          <h3>RGB &amp; Active IR with automatic switching</h3>
+          <p>Pilot tracks gaze reliably in normal lighting (<code>11.05 / 26.60 / 33.20 ms</code> RGB compute, <code>3.25%</code> diagonal aiming error) and switches to dark-room Active IR when ambient light drops (<code>14.55 / 22.64 / 31.25 ms</code>, <code>5.64%</code> diagonal aiming error), returning automatically to RGB when room light resumes.</p>
+          <p>CPU ceiling reaches <code>79.4 FPS</code> at <code>145.7 MB</code> RSS. Close both eyes for 1.2 seconds anytime to pause cursor control without touching the keyboard.</p>
+        </article>
+        <div class="stack">
+          <article class="card">
+            <h3>Streaming offline dictation</h3>
+            <p>Runs <code>sherpa-onnx</code> Moonshine base INT8 + Silero VAD completely offline using <code>LocalAgreement-2</code> streaming output and palm muting to prevent accidental triggers.</p>
+          </article>
+          <article class="card">
+            <h3>Hands-free wake listener</h3>
+            <p>Say <em>“Pilot”</em>, <em>“Hey Pilot”</em>, or <em>“open Pilot”</em> to launch via the local Windows <code>en-US</code> speech recognizer. Releases the microphone while Pilot is open.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="shortcuts" class="section" aria-labelledby="shortcuts-title">
+      <div class="section-head">
+        <h2 id="shortcuts-title">Safety controls &amp; shortcuts</h2>
+        <p>Keyboard fallbacks and voice commands keep accidental input easy to stop.</p>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th scope="col">Control</th><th scope="col">Action</th></tr></thead>
+          <tbody>
+            <tr><td><kbd>F8</kbd> or close both eyes (~1.2 s)</td><td>Pause or resume cursor control</td></tr>
+            <tr><td><kbd>F7</kbd></td><td>Recenter gaze pointer</td></tr>
+            <tr><td><kbd>F9</kbd></td><td>Recalibrate screen targets &amp; wink exercises</td></tr>
+            <tr><td><kbd>F10</kbd> or say <em>“stop Pilot”</em></td><td>End the desktop session</td></tr>
+            <tr><td>Say <em>“pause listener”</em> / <em>“stop scrolling”</em></td><td>Mute voice commands only, or stop scrolling only</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section" aria-labelledby="guides-title">
+      <div class="section-head">
+        <h2 id="guides-title">Guides</h2>
+        <p>Setup steps for calibration, Active IR webcams, and offline speech dictation.</p>
+      </div>
+      <div class="guide-list">
+        <a class="guide-card" href="guides/hands-free-setup/">
+          <h3>Hands-Free Setup &amp; Calibration Guide</h3>
+          <p>First-run setup wizard, screen-target calibration, wink click exercises, Active IR fallback, and resetting saved preferences.</p>
+          <span class="guide-cta">Open setup guide &rarr;</span>
+        </a>
+        <a class="guide-card" href="guides/voice-dictation/">
+          <h3>Offline Voice Dictation &amp; Wake Word</h3>
+          <p>How Moonshine INT8 + Silero VAD work locally, palm muting, Windows Speech wake phrases, and CLI flags for managing startup.</p>
+          <span class="guide-cta">Open voice guide &rarr;</span>
+        </a>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="wrap footer-inner">
+      <span>Pilot v0.2.0 &middot; Built by <a href="https://parthmohnot.dev/">Parth Mohnot</a>.</span>
+      <nav aria-label="Links">
+        <a href="guides/">Guides</a>
+        <a href="https://github.com/parm2006/Pilot">Source code</a>
+        <a href="https://github.com/parm2006/Pilot/releases/latest">Releases</a>
+        <a href="https://parm2006.github.io/">All apps &amp; pages</a>
+        <a href="https://parthmohnot.dev/">Parth Mohnot</a>
+      </nav>
+    </div>
+  </footer>
+</body>
+</html>

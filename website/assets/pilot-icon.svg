@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <title>Pilot — cursor-plane mark</title>
+  <defs>
+    <clipPath id="pilot-clip">
+      <path d="M 57.78 36.74 L 184.02 385.93 L 198.05 384.46 L 241.6 295.13 L 314.69 382.24 L 295.5 445.73 L 311.74 475.26 L 356.03 411.77 L 383.35 412.51 L 385.56 386.67 L 452.74 359.36 L 432.81 337.21 L 361.94 341.64 L 289.59 253.79 L 386.3 220.56 L 389.99 206.54 Z"/>
+    </clipPath>
+    <linearGradient id="pilot-lit" x1="57.78" y1="36.74" x2="452.74" y2="359.36" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#B4B4B8"/>
+      <stop offset="50%" stop-color="#919195"/>
+      <stop offset="100%" stop-color="#76767A"/>
+    </linearGradient>
+    <linearGradient id="pilot-shade" x1="57.78" y1="36.74" x2="184.02" y2="475.26" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#606064"/>
+      <stop offset="55%" stop-color="#555558"/>
+      <stop offset="100%" stop-color="#4A4A4E"/>
+    </linearGradient>
+  </defs>
+  <g clip-path="url(#pilot-clip)">
+    <path d="M 57.78 36.74 L 184.02 385.93 L 198.05 384.46 L 241.6 295.13 L 314.69 382.24 L 295.5 445.73 L 311.74 475.26 L 356.03 411.77 L 383.35 412.51 Z" fill="url(#pilot-shade)"/>
+    <path d="M 57.78 36.74 L 383.35 412.51 L 385.56 386.67 L 452.74 359.36 L 432.81 337.21 L 361.94 341.64 L 289.59 253.79 L 386.3 220.56 L 389.99 206.54 Z" fill="url(#pilot-lit)"/>
+    <line x1="57.78" y1="36.74" x2="383.35" y2="412.51" stroke="#C8C8CC" stroke-opacity="0.35" stroke-width="2.5" stroke-linecap="round"/>
+  </g>
+  <path d="M 57.78 36.74 L 184.02 385.93 L 198.05 384.46 L 241.6 295.13 L 314.69 382.24 L 295.5 445.73 L 311.74 475.26 L 356.03 411.77 L 383.35 412.51 L 385.56 386.67 L 452.74 359.36 L 432.81 337.21 L 361.94 341.64 L 289.59 253.79 L 386.3 220.56 L 389.99 206.54 Z" stroke="#3F3F44" stroke-width="3" stroke-linejoin="round"/>
+</svg>

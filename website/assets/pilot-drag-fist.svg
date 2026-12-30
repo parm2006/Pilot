@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <title>Pilot grab cursor</title>
+  <defs>
+    <linearGradient id="g-lit" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#B8B8BC"/><stop offset="100%" stop-color="#8E8E92"/>
+    </linearGradient>
+    <linearGradient id="g-shade" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6E6E72"/><stop offset="100%" stop-color="#56565A"/>
+    </linearGradient>
+    <clipPath id="c-claw">
+      <path d="M16 12 L20 12 L22 18 L22 36 L28 36 L30 33 L34 33 L36 36 L42 36 L42 18 L44 12 L48 12 L54 18 L54 34 L50 38 L39 45 L38 54 L26 54 L25 45 L14 38 L10 34 L10 18 Z"/>
+    </clipPath>
+  </defs>
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <g clip-path="url(#c-claw)">
+      <rect x="8" y="6" width="24" height="52" fill="url(#g-shade)"/>
+      <rect x="32" y="6" width="24" height="52" fill="url(#g-lit)"/>
+    </g>
+    <path d="M16 12 L20 12 L22 18 L22 36 L28 36 L30 33 L34 33 L36 36 L42 36 L42 18 L44 12 L48 12 L54 18 L54 34 L50 38 L39 45 L38 54 L26 54 L25 45 L14 38 L10 34 L10 18 Z" fill="none" stroke="#3F3F44" stroke-width="1.6"/>
+    <line x1="32" y1="34.5" x2="32" y2="52.5" stroke="#C8C8CC" stroke-opacity="0.35" stroke-width="1"/>
+  </g>
+</svg>
